@@ -85,6 +85,7 @@ from music_assistant.constants import (
     MASS_LOGGER_NAME,
     STREAM_STALL_TIMEOUT,
     STREAM_START_TIMEOUT,
+    STREAMDETAILS_INBAND_TITLE_KEY,
     VERBOSE_LOG_LEVEL,
 )
 from music_assistant.controllers.streams.audio_analysis import (
@@ -2865,6 +2866,20 @@ class StreamsAudio:
         cleaned_stream_title = clean_stream_title(stream_title)
 
         if not cleaned_stream_title:
+            return
+
+        if streamdetails.stream_metadata_update_callback is not None:
+            # The provider owns stream_metadata (and stream_title is a derived view
+            # of it); record the in-band title separately for the provider to consume.
+            if streamdetails.data is None:
+                streamdetails.data = {}
+            if streamdetails.data.get(STREAMDETAILS_INBAND_TITLE_KEY) != cleaned_stream_title:
+                self.logger.log(
+                    VERBOSE_LOG_LEVEL,
+                    "ICY Radio streamtitle (in-band): %s",
+                    cleaned_stream_title,
+                )
+                streamdetails.data[STREAMDETAILS_INBAND_TITLE_KEY] = cleaned_stream_title
             return
 
         if cleaned_stream_title == streamdetails.stream_title:

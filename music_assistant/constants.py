@@ -326,6 +326,11 @@ CONFIGURABLE_CORE_CONTROLLERS = (
     "tasks",
 )
 VERBOSE_LOG_LEVEL: Final[int] = 5
+
+# StreamDetails.data key where the streams controller records the in-band (ICY)
+# stream title when a provider owns stream_metadata via its update callback
+# (StreamDetails.stream_title is a derived view whose setter would overwrite it).
+STREAMDETAILS_INBAND_TITLE_KEY: Final[str] = "inband_stream_title"
 PROVIDERS_WITH_SHAREABLE_URLS = ("spotify", "qobuz", "apple_music", "deezer")
 
 
