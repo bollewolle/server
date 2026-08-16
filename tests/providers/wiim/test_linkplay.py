@@ -118,6 +118,8 @@ def _mock_native_groups() -> MagicMock:
     groups.set_members = AsyncMock()
     groups.schedule_reconcile = MagicMock()
     groups.unregister = MagicMock()
+
+    groups.set_self_role = MagicMock(return_value=False)
     return groups
 
 
@@ -719,6 +721,24 @@ class TestTopologyFeeder:
         await player._feed_native_topology()
 
         mock_provider.native_groups.set_self_role.assert_called_once_with(EDIFIER_PLAYER_ID, True)
+
+    async def test_self_role_recorded_before_a_failing_slave_read(
+        self, mock_provider: MagicMock, mock_pywiim_player: MagicMock, mock_upnp_device: MagicMock
+    ) -> None:
+        """A former follower becoming leader clears its self-role even if the read fails."""
+        # now a master (no longer a follower), but the first slave-list read fails
+        mock_pywiim_player.is_master = True
+        mock_pywiim_player.is_slave = False
+        mock_pywiim_player.client.get_slaves_info = AsyncMock(side_effect=WiiMError("boom"))
+        mock_provider.native_groups.set_self_role.return_value = True  # self-role changed
+        player = _make_player(mock_provider, mock_pywiim_player, mock_upnp_device)
+
+        await player._feed_native_topology()
+
+        # the self-role is recorded before the fallible read, and the change is
+        # reconciled even though the slave-list read failed
+        mock_provider.native_groups.set_self_role.assert_called_once_with(EDIFIER_PLAYER_ID, False)
+        mock_provider.native_groups.reconcile.assert_awaited_once()
 
     async def test_unchanged_list_skips_reconcile(
         self, mock_provider: MagicMock, mock_pywiim_player: MagicMock, mock_upnp_device: MagicMock

@@ -11,7 +11,6 @@ from music_assistant_models.player import DeviceInfo
 from pywiim import WiiMClient
 from wiim import PlayingStatus, WiimDevice
 from wiim.exceptions import WiimException
-from wiim.models import WiimGroupRole
 
 from music_assistant.constants import (
     EXTERNAL_PAUSE_IDLE_TIMEOUT,
@@ -378,8 +377,9 @@ class WiimPlayer(Player):
         self._update_ma_state_from_sdk_cache()
         for sv in state_variables:
             if sv.name == "LastChange" and sv.value and "Slave" in str(sv.value):
-                # a slave was added/removed: force the coordinator to re-read topology
-                self.mass.create_task(self._native_groups.refresh_leader(self, force=True))
+                # a slave was added/removed: force a live topology + self-role re-read,
+                # deduplicated so a burst of events coalesces into one refresh.
+                self._schedule_topology_refresh()
                 break
 
     def _handle_sdk_play_queue_event(
@@ -405,11 +405,9 @@ class WiimPlayer(Player):
         self._attr_volume_level = self.device.volume
         self._attr_volume_muted = self.device.is_muted
 
-        # The coordinator is the single native topology authority across both backends.
-        # Feed the SDK's own view as the self-follower fallback so an official device
-        # following any leader is still recognised even before a leader lists it.
-        snapshot = self._wiim_controller.get_group_snapshot(self.device.udn)
-        self._native_groups.set_self_role(self.player_id, snapshot.role == WiimGroupRole.FOLLOWER)
+        # The coordinator is the single native topology authority across both backends;
+        # this mapper only reads the role, never writes it. The self-follower signal is
+        # fed from a live group read on the poll/event refresh path.
         if self._native_groups.role_of(self.player_id) == NativeGroupRole.FOLLOWER:
             # Following a leader (possibly a generic one): MA derives playback from the
             # leader, so this player publishes only its own volume/mute here.
@@ -543,6 +541,13 @@ class WiimPlayer(Player):
         except WiimException as err:
             self.logger.warning("Failed to re-subscribe for %s: %s", self._attr_name, err)
         self._update_ma_state_from_sdk_cache()
+
+    def _schedule_topology_refresh(self) -> None:
+        """Schedule a deduplicated live topology + self-role re-read for this player."""
+        self.mass.create_task(
+            self._native_groups.refresh_leader(self, force=True),
+            task_id=f"wiim_topology_{self.player_id}",
+        )
 
     async def _refresh_device_status(self) -> None:
         """Fetch fresh transport state, play mode and volume from the device."""

@@ -11,7 +11,6 @@ from wiim.exceptions import (
     WiimInvalidDataException,
     WiimRequestException,
 )
-from wiim.models import WiimGroupRole
 
 from music_assistant.models.player import PlayerMedia
 from music_assistant.providers.wiim.constants import PLAYER_ID_PREFIX, SOURCE_NETWORK
@@ -31,6 +30,8 @@ def _mock_native_groups() -> MagicMock:
     groups.set_members = AsyncMock()
     groups.schedule_reconcile = MagicMock()
     groups.unregister = MagicMock()
+
+    groups.set_self_role = MagicMock(return_value=False)
     return groups
 
 
@@ -764,12 +765,10 @@ class TestSetMembers:
         mark_dirty.assert_called_once()
         player.update_state.assert_called()
 
-    def test_official_feeds_self_reported_follower_role(
+    def test_state_mapper_only_reads_role_never_writes(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
     ) -> None:
-        """The SDK's own follower view is fed as the self-follower fallback signal."""
-        snapshot = mock_provider.wiim_controller.get_group_snapshot.return_value
-        snapshot.role = WiimGroupRole.FOLLOWER
+        """The synchronous mapper reads the coordinator role and never writes self-role."""
         player = WiimPlayer(
             provider=mock_provider,
             player_id=f"{PLAYER_ID_PREFIX}{mock_wiim_device.udn}",
@@ -779,6 +778,24 @@ class TestSetMembers:
 
         player._update_ma_state_from_sdk_cache()
 
-        mock_provider.native_groups.set_self_role.assert_called_with(
-            f"{PLAYER_ID_PREFIX}{mock_wiim_device.udn}", True
+        mock_provider.native_groups.role_of.assert_called()
+        mock_provider.native_groups.set_self_role.assert_not_called()
+
+    def test_topology_event_schedules_deduplicated_live_refresh(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """A RenderingControl slave event schedules a deduped live topology refresh."""
+        player = WiimPlayer(
+            provider=mock_provider,
+            player_id=f"{PLAYER_ID_PREFIX}{mock_wiim_device.udn}",
+            device=mock_wiim_device,
         )
+        player.update_state = MagicMock()  # type: ignore[misc,method-assign]
+        sv = MagicMock()
+        sv.name = "LastChange"
+        sv.value = "<Event><Slave>1</Slave></Event>"
+
+        player._handle_sdk_rendering_control_event(MagicMock(), [sv])
+
+        _, kwargs = mock_provider.mass.create_task.call_args
+        assert kwargs.get("task_id") == f"wiim_topology_{PLAYER_ID_PREFIX}{mock_wiim_device.udn}"

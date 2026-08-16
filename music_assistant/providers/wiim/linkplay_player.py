@@ -394,13 +394,20 @@ class LinkPlayPlayer(Player):
         self._push_state()
 
     async def _feed_native_topology(self) -> None:
-        """Push this device's raw slave list to the topology coordinator."""
+        """Push this device's own role and slave list to the topology coordinator."""
+        # record the device's own follower/leader report FIRST, before any fallible
+        # read, so a failed slave-list read can never leave a stale self-follower flag
+        # set (which would suppress a device that has just become a leader).
+        self_changed = self._native_groups.set_self_role(self.player_id, self._pywiim.is_slave)
         if self._pywiim.is_master:
             try:
                 slaves: list[Any] = await self._client.get_slaves_info()
             except WiiMError as err:
-                # keep the last known list so a transient read error never drops members
+                # keep the last known list so a transient read error never drops members,
+                # but still reconcile if the self-role changed this poll
                 self.logger.debug("Failed to fetch slave list for %s: %s", self.name, err)
+                if self_changed:
+                    await self._native_groups.reconcile()
                 return
             raw = [
                 uuid
@@ -410,10 +417,7 @@ class LinkPlayPlayer(Player):
         else:
             # followers and solo players never manage members themselves
             raw = []
-        # a generic device physically following a leader MA has not discovered still
-        # knows it is grouped: feed that so its state/grouping stay suppressed.
-        self._native_groups.set_self_role(self.player_id, self._pywiim.is_slave)
-        if self._native_groups.set_leader_slaves(self.player_id, raw):
+        if self._native_groups.set_leader_slaves(self.player_id, raw) or self_changed:
             await self._native_groups.reconcile()
 
     def _push_state(self) -> None:

@@ -160,6 +160,12 @@ class WiimProvider(PlayerProvider):
             await player.setup()
             await self.mass.players.register_or_update(player)
             self.native_groups.schedule_reconcile()
+            # read the live role/topology once now so an already-grouped device is
+            # recognised promptly instead of only on its first adaptive poll
+            self.mass.create_task(
+                self.native_groups.refresh_leader(player, force=True),
+                task_id=f"wiim_topology_{player_id}",
+            )
             self.logger.info("WiiM player registered: %s (%s)", wiim_dev.name, player_id)
         except Exception:
             self.logger.exception("Failed to register WiiM player %s", wiim_dev.name)
@@ -222,6 +228,10 @@ class WiimProvider(PlayerProvider):
                 await player.cleanup_resources()
         if registered:
             self.native_groups.schedule_reconcile()
+            self.mass.create_task(
+                self.native_groups.refresh_leader(player, force=True),
+                task_id=f"wiim_topology_{player_id}",
+            )
             self.logger.info("LinkPlay player registered: %s (%s)", player.name, player_id)
 
     def _candidate_locations(

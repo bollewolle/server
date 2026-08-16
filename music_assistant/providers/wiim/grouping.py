@@ -15,8 +15,6 @@ from .constants import BACKEND_GENERIC, BACKEND_OFFICIAL
 from .helpers import match_slave_uuid_to_player_id
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
-
     from pywiim import WiiMClient
     from pywiim.models import DeviceGroupInfo
 
@@ -81,12 +79,7 @@ class NativeGroupCoordinator:
 
     def role_of(self, player_id: str) -> NativeGroupRole:
         """Return the native topology role of a player."""
-        role = self._role.get(player_id, NativeGroupRole.STANDALONE)
-        if role == NativeGroupRole.STANDALONE and player_id in self._self_follower:
-            # a device following a leader MA has not discovered: still a follower,
-            # just without a known leader (leader_of stays None).
-            return NativeGroupRole.FOLLOWER
-        return role
+        return self._role.get(player_id, NativeGroupRole.STANDALONE)
 
     def members_of(self, player_id: str) -> list[str]:
         """
@@ -119,20 +112,27 @@ class NativeGroupCoordinator:
 
     # --- Topology feeders ---
 
-    def set_self_role(self, player_id: str, is_follower: bool) -> None:
+    def set_self_role(self, player_id: str, is_follower: bool) -> bool:
         """
         Record a player's own report of whether it is a follower.
 
         This is the fallback for a device following a leader MA has not discovered:
         the leader never lists it here, but the device itself knows it is grouped.
+        The recorded value only takes effect on the next reconcile.
 
         :param player_id: The player reporting its own role.
         :param is_follower: Whether the device reports itself as a follower.
+        :return: Whether this changed the player's recorded self-follower state.
         """
         if is_follower:
+            if player_id in self._self_follower:
+                return False
             self._self_follower.add(player_id)
-        else:
-            self._self_follower.discard(player_id)
+            return True
+        if player_id not in self._self_follower:
+            return False
+        self._self_follower.discard(player_id)
+        return True
 
     def set_leader_slaves(self, player_id: str, raw_slave_uuids: list[str]) -> bool:
         """
@@ -149,15 +149,17 @@ class NativeGroupCoordinator:
 
     async def refresh_leader(self, player: NativePlayer, *, force: bool = False) -> bool:
         """
-        Re-read a player's slave list over its command client and reconcile.
+        Re-read a player's live group state over its command client and reconcile.
 
-        Reads for one leader are serialized so overlapping refreshes cannot apply an
-        older response after a newer one. A failed read keeps the previous list so a
-        temporarily unreachable leader does not lose its members.
+        A single ``get_device_group_info`` read yields both the device's own role
+        (the self-follower signal) and, when it leads, its slave list. Reads for one
+        player are serialized so overlapping refreshes cannot apply an older response
+        after a newer one, and a failed read keeps the previous state so a temporarily
+        unreachable device loses neither its members nor its self-role.
 
-        :param player: The player whose live slave list to read.
+        :param player: The player whose live group state to read.
         :param force: Read now even if the slow TTL has not elapsed.
-        :return: Whether a fresh slave list was actually read and applied.
+        :return: Whether a fresh group state was actually read and applied.
         """
         if not player.native_ip:
             # no address to command yet (never seen or currently unavailable)
@@ -171,13 +173,15 @@ class NativeGroupCoordinator:
             ):
                 return False
             try:
-                slaves = await player.make_command_client().get_slaves_info()
+                info = await player.make_command_client().get_device_group_info()
             except WiiMError as err:
                 self._provider.logger.debug(
-                    "Failed to read slave list for %s: %s", player.player_id, err
+                    "Failed to read group state for %s: %s", player.player_id, err
                 )
                 return False
-            self.set_leader_slaves(player.player_id, _raw_uuids(slaves))
+            self.set_self_role(player.player_id, info.role == "slave")
+            raw = list(info.slave_uuids) if info.role == "master" else []
+            self.set_leader_slaves(player.player_id, raw)
         await self.reconcile()
         return True
 
@@ -292,6 +296,10 @@ class NativeGroupCoordinator:
             if player_id in members:
                 role[player_id] = NativeGroupRole.LEADER
             elif player_id in reverse:
+                role[player_id] = NativeGroupRole.FOLLOWER
+            elif player_id in self._self_follower:
+                # following a leader MA has not discovered: a follower with no known
+                # leader (leader_of stays None), still suppressed and not groupable.
                 role[player_id] = NativeGroupRole.FOLLOWER
             else:
                 role[player_id] = NativeGroupRole.STANDALONE
@@ -456,12 +464,3 @@ class NativeGroupCoordinator:
             raise PlayerCommandFailed(
                 f"Could not read group state of {member.player_id}: {err}"
             ) from err
-
-
-def _raw_uuids(slaves: Iterable[object]) -> list[str]:
-    """Extract the uuid of each slave entry, skipping malformed rows."""
-    return [
-        uuid
-        for slave in slaves
-        if isinstance(slave, dict) and isinstance(uuid := slave.get("uuid"), str) and uuid
-    ]
