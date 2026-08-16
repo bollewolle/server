@@ -379,14 +379,21 @@ class NativeGroupCoordinator:
                 raise PlayerCommandFailed(
                     f"Cannot group {member.player_id}: leader address unknown"
                 )
+            # the leader's device info selects the join mode (router-based for modern
+            # devices, Wi-Fi Direct for legacy masters). A Wi-Fi Direct join moves the
+            # follower onto the leader's private network, where MA can no longer poll or
+            # control it, so a mixed group over that mode is refused rather than broken.
+            leader_info = await self._leader_device_info(leader)
+            if leader_info is not None and leader_info.needs_wifi_direct_multiroom:
+                raise PlayerCommandFailed(
+                    f"Cannot group {member.player_id} with legacy leader {leader.player_id}: "
+                    "its Wi-Fi Direct multiroom would move the follower out of MA's reach"
+                )
             # the low-level join_slave (unlike the high-level join_group) does not disband
             # a member that leads its own group, so dissolve that group first: otherwise
             # its followers are orphaned once the member becomes this leader's follower.
             if followers := [m for m in self.members_of(member.player_id) if m != member.player_id]:
                 await self.set_members(member, None, followers)
-            # pass the leader's device info so pywiim selects the right join mode
-            # (router-based for modern devices, Wi-Fi Direct for legacy masters)
-            leader_info = await self._leader_device_info(leader)
             try:
                 await member.make_command_client().join_slave(
                     leader_ip, master_device_info=leader_info

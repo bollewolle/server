@@ -62,7 +62,9 @@ def _leader_client(slaves: list[str]) -> MagicMock:
     client = MagicMock()
     client.get_device_group_info = AsyncMock(side_effect=_info)
     client.get_slaves_info = AsyncMock(side_effect=_slaves_info)
-    client.get_device_info_model = AsyncMock(return_value=MagicMock())
+    client.get_device_info_model = AsyncMock(
+        return_value=MagicMock(needs_wifi_direct_multiroom=False)
+    )
     client.create_group = AsyncMock()
     client.kick_slave = AsyncMock(side_effect=_kick)
     return client
@@ -92,7 +94,9 @@ def _make_player(
         command_client.get_device_group_info = AsyncMock(
             return_value=MagicMock(role=live_role, master_uuid=live_master, slave_uuids=[])
         )
-        command_client.get_device_info_model = AsyncMock(return_value=MagicMock())
+        command_client.get_device_info_model = AsyncMock(
+            return_value=MagicMock(needs_wifi_direct_multiroom=False)
+        )
     player.make_command_client = MagicMock(return_value=command_client)
     player.on_native_group_update = MagicMock()
     return player
@@ -810,6 +814,24 @@ class TestMixedGrouping:
             await coordinator.set_members(leader, [FOLLOWER_ID], None)
         member_client.join_slave.assert_not_called()
 
+    async def test_mixed_add_rejects_wifi_direct_leader(self) -> None:
+        """A mixed join to a legacy Wi-Fi Direct leader fails typed instead of stranding the follower."""
+        member_client = MagicMock()
+        member_client.join_slave = AsyncMock()
+        leader_client = _leader_client([])
+        leader_client.get_device_info_model = AsyncMock(
+            return_value=MagicMock(needs_wifi_direct_multiroom=True)
+        )
+        leader = _make_player(
+            LEADER_ID, BACKEND_OFFICIAL, ip="192.168.1.20", command_client=leader_client
+        )
+        follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC, command_client=member_client)
+        coordinator, _ = _make_coordinator(leader, follower)
+
+        with pytest.raises(PlayerCommandFailed):
+            await coordinator.set_members(leader, [FOLLOWER_ID], None)
+        member_client.join_slave.assert_not_called()
+
     async def test_api_error_is_chained(self) -> None:
         """A device API error during a mixed join is chained into the typed failure."""
         member_client = MagicMock()
@@ -827,7 +849,7 @@ class TestMixedGrouping:
     async def test_mixed_join_passes_leader_device_info(self) -> None:
         """The leader's device info is passed so pywiim can pick the join mode."""
         slaves: list[str] = []
-        leader_info = MagicMock()
+        leader_info = MagicMock(needs_wifi_direct_multiroom=False)
         leader_client = _leader_client(slaves)
         leader_client.get_device_info_model = AsyncMock(return_value=leader_info)
         member_client = MagicMock()
@@ -862,7 +884,9 @@ class TestMixedGrouping:
 
         leader_client = MagicMock()
         leader_client.get_device_group_info = AsyncMock(side_effect=_info)
-        leader_client.get_device_info_model = AsyncMock(return_value=MagicMock())
+        leader_client.get_device_info_model = AsyncMock(
+            return_value=MagicMock(needs_wifi_direct_multiroom=False)
+        )
         member_client = MagicMock()
 
         async def _join_slave(*_args: object, **_kwargs: object) -> None:
