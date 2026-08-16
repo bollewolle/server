@@ -740,6 +740,25 @@ class TestRegistrationCleanup:
         assert LEADER_ID not in coordinator._raw_slaves  # pruned
         assert coordinator.role_of(FOLLOWER_ID) == NativeGroupRole.STANDALONE
 
+    async def test_refresh_discards_response_for_replaced_player(self) -> None:
+        """A read finishing after the player was replaced is not applied to the new one."""
+        client = MagicMock()
+        client.get_device_group_info = AsyncMock(return_value=_leader_info([FOLLOWER_HTTP_UUID]))
+        leader = _make_player(LEADER_ID, BACKEND_OFFICIAL, command_client=client)
+        follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC)
+        coordinator, provider = _make_coordinator(leader, follower)
+        # a fast unregister/re-register replaced the player instance during the read
+        replacement = _make_player(LEADER_ID, BACKEND_OFFICIAL)
+        provider.mass.players.get_player.side_effect = {
+            LEADER_ID: replacement,
+            FOLLOWER_ID: follower,
+        }.get
+
+        result = await coordinator.refresh_leader(leader, force=True)
+
+        assert result is False
+        assert coordinator.members_of(LEADER_ID) == []  # stale response not applied
+
 
 class TestSelfReportedFollower:
     """A device following a leader MA has not discovered still reports as a follower."""

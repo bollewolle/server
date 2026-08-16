@@ -547,10 +547,11 @@ class WiimPlayer(Player):
         self._update_ma_state_from_sdk_cache()
 
     def _schedule_topology_refresh(self) -> None:
-        """Schedule a deduplicated live topology + self-role re-read for this player."""
+        """Schedule a live topology + self-role re-read, preempting any stale one."""
         self.mass.create_task(
             self._native_groups.refresh_leader(self, force=True),
             task_id=f"wiim_topology_{self.player_id}",
+            abort_existing=True,
         )
 
     async def _refresh_device_status(self) -> None:

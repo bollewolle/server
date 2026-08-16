@@ -185,6 +185,10 @@ class NativeGroupCoordinator:
                     "Failed to read group state for %s: %s", player.player_id, err
                 )
                 return False
+            # the player may have been unregistered/replaced during the await; never
+            # apply a stale device response to a different registered instance
+            if self._mass.players.get_player(player.player_id) is not player:
+                return False
             self.set_self_role(player.player_id, info.role == "slave")
             raw = list(info.slave_uuids) if info.role == "master" else []
             self.set_leader_slaves(player.player_id, raw)

@@ -165,6 +165,7 @@ class WiimProvider(PlayerProvider):
             self.mass.create_task(
                 self.native_groups.refresh_leader(player, force=True),
                 task_id=f"wiim_topology_{player_id}",
+                abort_existing=True,
             )
             self.logger.info("WiiM player registered: %s (%s)", wiim_dev.name, player_id)
         except Exception:
@@ -231,6 +232,7 @@ class WiimProvider(PlayerProvider):
             self.mass.create_task(
                 self.native_groups.refresh_leader(player, force=True),
                 task_id=f"wiim_topology_{player_id}",
+                abort_existing=True,
             )
             self.logger.info("LinkPlay player registered: %s (%s)", player.name, player_id)
 
