@@ -110,6 +110,10 @@ class NativeGroupCoordinator:
 
         :param player: The player requesting its grouping candidates.
         """
+        if self._is_unknown_leader_follower(player.player_id):
+            # this device follows a group MA has not discovered: it cannot be cleanly
+            # detached, so it must not be offered any grouping candidates of its own.
+            return set()
         return {
             peer.player_id
             for peer in self._native_players()
@@ -349,6 +353,13 @@ class NativeGroupCoordinator:
 
     async def _join(self, leader: NativePlayer, member: NativePlayer) -> None:
         """Join a member to a leader over the correct backend path and verify it."""
+        if self._is_unknown_leader_follower(member.player_id):
+            # re-check at command time: another player's cached can_group_with may still
+            # list this device after a live refresh flipped only its internal role. It
+            # follows a group MA has not discovered and cannot be cleanly detached first.
+            raise PlayerCommandFailed(
+                f"Cannot group {member.player_id}: it follows a group MA has not discovered"
+            )
         if leader.native_backend == BACKEND_OFFICIAL and member.native_backend == BACKEND_OFFICIAL:
             leader_udn = cast("WiimPlayer", leader).native_device_udn
             member_udn = cast("WiimPlayer", member).native_device_udn
@@ -368,6 +379,11 @@ class NativeGroupCoordinator:
                 raise PlayerCommandFailed(
                     f"Cannot group {member.player_id}: leader address unknown"
                 )
+            # the low-level join_slave (unlike the high-level join_group) does not disband
+            # a member that leads its own group, so dissolve that group first: otherwise
+            # its followers are orphaned once the member becomes this leader's follower.
+            if followers := [m for m in self.members_of(member.player_id) if m != member.player_id]:
+                await self.set_members(member, None, followers)
             # pass the leader's device info so pywiim selects the right join mode
             # (router-based for modern devices, Wi-Fi Direct for legacy masters)
             leader_info = await self._leader_device_info(leader)

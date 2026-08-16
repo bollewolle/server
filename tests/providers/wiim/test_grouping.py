@@ -367,6 +367,16 @@ class TestCanGroupWith:
 
         assert coordinator.can_group_with(me) == set()
 
+    async def test_unknown_leader_follower_offered_no_candidates(self) -> None:
+        """A device that itself follows an undiscovered leader gets no candidates."""
+        me = _make_player(LEADER_ID, BACKEND_GENERIC)
+        peer = _make_player("wiim_uuid:official-peer", BACKEND_OFFICIAL)
+        coordinator, _ = _make_coordinator(me, peer)
+        coordinator.set_self_role(LEADER_ID, True)  # follows an undiscovered leader
+        await coordinator.reconcile()
+
+        assert coordinator.can_group_with(me) == set()
+
 
 class TestSameBackendGrouping:
     """Same-backend grouping keeps each backend's native path, verified leader-side."""
@@ -664,6 +674,61 @@ class TestMixedGrouping:
         member_client.join_slave.assert_awaited_once()
         assert member_client.join_slave.await_args.args[0] == leader.native_ip
         member_client.close.assert_not_called()
+
+    async def test_mixed_add_of_unknown_leader_follower_raises(self) -> None:
+        """Joining a member that follows an undiscovered group fails typed at command time."""
+        member_client = MagicMock()
+        member_client.join_slave = AsyncMock()
+        leader = _make_player(
+            LEADER_ID, BACKEND_OFFICIAL, ip="192.168.1.20", command_client=_leader_client([])
+        )
+        follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC, command_client=member_client)
+        coordinator, _ = _make_coordinator(leader, follower)
+        coordinator.set_self_role(FOLLOWER_ID, True)  # follows an undiscovered leader
+        await coordinator.reconcile()
+
+        with pytest.raises(PlayerCommandFailed):
+            await coordinator.set_members(leader, [FOLLOWER_ID], None)
+        member_client.join_slave.assert_not_called()
+
+    async def test_mixed_add_dissolves_members_existing_group_first(self) -> None:
+        """A member that leads its own group is dissolved before joining as a follower."""
+        sub_id = "wiim_uuid:B1B2C3D4-E5F6-A7B8-C9D0-E1F2B1B2C3D4"
+        sub_http_uuid = "B1B2C3D4E5F6A7B8C9D0E1F2"
+        # the member currently leads a generic sub-follower; leaving drops it from the
+        # member's own live slave list, which the dissolve verification then reads.
+        member_slaves = [sub_http_uuid]
+
+        async def _sub_leave() -> None:
+            member_slaves.remove(sub_http_uuid)
+
+        sub_pywiim = MagicMock()
+        sub_pywiim.leave_group = AsyncMock(side_effect=_sub_leave)
+        sub_follower = _make_player(sub_id, BACKEND_GENERIC, pywiim=sub_pywiim)
+        member_client = _leader_client(member_slaves)
+        member = _make_player(
+            FOLLOWER_ID, BACKEND_GENERIC, ip="192.168.1.40", command_client=member_client
+        )
+        new_slaves: list[str] = []
+        member_client.join_slave = AsyncMock(
+            side_effect=lambda *_a, **_k: new_slaves.append(FOLLOWER_HTTP_UUID)
+        )
+        leader = _make_player(
+            LEADER_ID,
+            BACKEND_OFFICIAL,
+            ip="192.168.1.20",
+            command_client=_leader_client(new_slaves),
+        )
+        coordinator, _ = _make_coordinator(leader, member, sub_follower)
+        coordinator.set_leader_slaves(FOLLOWER_ID, [sub_http_uuid])
+        await coordinator.reconcile()
+        assert coordinator.members_of(FOLLOWER_ID) == [FOLLOWER_ID, sub_id]
+
+        await coordinator.set_members(leader, [FOLLOWER_ID], None)
+
+        sub_pywiim.leave_group.assert_awaited_once()  # the member's group was dissolved
+        member_client.join_slave.assert_awaited_once()  # before the member itself joined
+        assert member_client.join_slave.await_args.args[0] == leader.native_ip
 
     async def test_mixed_remove_kicks_follower_from_leader(self) -> None:
         """A cross-backend/recovered remove kicks the follower from the leader."""
