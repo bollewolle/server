@@ -192,12 +192,12 @@ class NativeGroupCoordinator:
                 info = await client.get_device_group_info()
                 if info.role == "slave":
                     is_follower, raw = True, []
-                elif info.role == "master":
-                    is_follower, raw = False, list(info.slave_uuids)
                 else:
-                    # get_device_group_info swallows a failed slave-list read and reports
-                    # "solo", which would wipe a real leader's members; confirm with a
-                    # strict read so a transient failure retains the cached topology.
+                    # a non-slave is a leader or solo, but get_device_group_info both
+                    # swallows a failed slave-list read (reporting solo) and can report a
+                    # master with empty slave uuids when it derived them from status ip
+                    # strings; read the authoritative getSlaveList so members resolve and
+                    # a transient failure retains the cached topology (handled below).
                     is_follower = False
                     raw = self._normalize_slave_uuids(await client.get_slaves_info())
             except WiiMError as err:
@@ -408,15 +408,16 @@ class NativeGroupCoordinator:
                 raise PlayerCommandFailed(
                     f"Cannot group {member.player_id}: leader address unknown"
                 )
-            # the leader's device info selects the join mode (router-based for modern
-            # devices, Wi-Fi Direct for legacy masters). A Wi-Fi Direct join moves the
-            # follower onto the leader's private network, where MA can no longer poll or
-            # control it, so a mixed group over that mode is refused rather than broken.
-            leader_info = await self._leader_device_info(leader)
-            if leader_info is not None and leader_info.needs_wifi_direct_multiroom:
+            # a Wi-Fi Direct join moves the follower onto the leader's private network,
+            # where MA can no longer poll or control it. pywiim uses that legacy mode when
+            # EITHER device requires it, so refuse the mixed group when the leader or the
+            # member is a legacy master, rather than forming an uncontrollable group.
+            leader_info = await self._device_info(leader)
+            member_info = await self._device_info(member)
+            if self._requires_wifi_direct(leader_info) or self._requires_wifi_direct(member_info):
                 raise PlayerCommandFailed(
-                    f"Cannot group {member.player_id} with legacy leader {leader.player_id}: "
-                    "its Wi-Fi Direct multiroom would move the follower out of MA's reach"
+                    f"Cannot group {member.player_id} with {leader.player_id}: legacy "
+                    "Wi-Fi Direct multiroom would move the follower out of MA's reach"
                 )
             # the low-level join_slave (unlike the high-level join_group) does not disband
             # a member that leads its own group, so dissolve that group first: otherwise
@@ -430,10 +431,12 @@ class NativeGroupCoordinator:
             except WiiMError as err:
                 raise PlayerCommandFailed(f"Failed to group {member.player_id}: {err}") from err
         await self._verify_membership(leader, member, joined=True)
-        # the member is now a follower and manages no members of its own; drop any
-        # slave list it cached while it was a leader so a later leave cannot resurrect
-        # a ghost group from that stale list.
+        # the member is now a follower and manages no members of its own; drop any slave
+        # list it cached while it was a leader so a later leave cannot resurrect a ghost
+        # group, and record its follower role so it stays suppressed even if its leader is
+        # unregistered before the member's next live read (whose TTL was just advanced).
         self.set_leader_slaves(member.player_id, [])
+        self.set_self_role(member.player_id, True)
 
     async def _leave(self, leader: NativePlayer, member: NativePlayer) -> None:
         """Remove a member from a leader over the correct backend path and verify it."""
@@ -562,19 +565,24 @@ class NativeGroupCoordinator:
             f"{member.player_id} did not {verb} the group led by {leader.player_id}"
         )
 
-    async def _leader_device_info(self, leader: NativePlayer) -> DeviceInfo | None:
+    async def _device_info(self, player: NativePlayer) -> DeviceInfo | None:
         """
-        Read a leader's device info for join-mode selection, best-effort.
+        Read a player's device info for join-mode selection, best-effort.
 
         A failed read falls back to router-based grouping (device info None), which
         is correct for modern devices; only legacy Wi-Fi Direct masters need it.
 
-        :param leader: The leader a follower is being joined to.
+        :param player: The player whose device info to read.
         """
         try:
-            return await leader.make_command_client().get_device_info_model()
+            return await player.make_command_client().get_device_info_model()
         except WiiMError as err:
             self._provider.logger.debug(
-                "Could not read device info for leader %s: %s", leader.player_id, err
+                "Could not read device info for %s: %s", player.player_id, err
             )
             return None
+
+    @staticmethod
+    def _requires_wifi_direct(info: DeviceInfo | None) -> bool:
+        """Return whether a device requires legacy Wi-Fi Direct multiroom grouping."""
+        return info is not None and info.needs_wifi_direct_multiroom
