@@ -55,3 +55,24 @@ def test_without_callback_icy_builds_stream_metadata() -> None:
     assert sd.stream_metadata.title == "Some Song"
     assert sd.stream_metadata.artist == "Some Artist"
     assert sd.stream_title == "Some Artist - Some Song"
+
+
+def test_record_inband_title_without_callback_defers_to_caller() -> None:
+    """Without a provider callback the helper records nothing and returns False."""
+    audio = StreamsAudio(MagicMock())
+    sd = _stream_details(with_callback=False)
+
+    assert audio._record_inband_stream_title(sd, "Some Artist - Some Song") is False
+    assert sd.data is None
+
+
+def test_record_inband_title_with_callback_records_on_data() -> None:
+    """With a provider callback the helper records the title and claims handling."""
+    audio = StreamsAudio(MagicMock())
+    sd = _stream_details(with_callback=True)
+
+    assert audio._record_inband_stream_title(sd, "Some Artist - Some Song") is True
+    assert sd.data is not None
+    assert sd.data[STREAMDETAILS_INBAND_TITLE_KEY] == "Some Artist - Some Song"
+    assert sd.stream_metadata is None
+    assert sd.stream_title is None

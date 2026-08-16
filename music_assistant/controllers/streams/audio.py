@@ -506,7 +506,11 @@ class StreamsAudio:
                     else:
                         stream_title = artist
                     cleaned_title = clean_stream_title(stream_title)
-                    if cleaned_title and cleaned_title != streamdetails.stream_title:
+                    if not cleaned_title:
+                        return
+                    if self._record_inband_stream_title(streamdetails, cleaned_title):
+                        return
+                    if cleaned_title != streamdetails.stream_title:
                         self.logger.log(VERBOSE_LOG_LEVEL, "In-band metadata: %s", cleaned_title)
                         streamdetails.stream_title = cleaned_title
                         self._update_radio_stream_metadata(
@@ -2831,6 +2835,29 @@ class StreamsAudio:
             return read_named_pipe(streamdetails.path)
         raise AudioError(f"Unsupported stream_type {streamdetails.stream_type} for AudioSource")
 
+    def _record_inband_stream_title(self, streamdetails: StreamDetails, cleaned_title: str) -> bool:
+        """
+        Record an in-band stream title for provider-owned metadata, if applicable.
+
+        When the provider owns stream_metadata through its update callback (and
+        stream_title is only a derived view of it), writing either from the stream
+        reader would fight the provider. The cleaned in-band title is recorded on
+        StreamDetails.data instead, as the identity signal for the provider callback.
+
+        :param streamdetails: StreamDetails carrying the stream.
+        :param cleaned_title: Cleaned in-band stream title.
+        :returns: True when recorded (the caller must not write stream metadata);
+            False when no provider callback exists and normal handling applies.
+        """
+        if streamdetails.stream_metadata_update_callback is None:
+            return False
+        if streamdetails.data is None:
+            streamdetails.data = {}
+        if streamdetails.data.get(STREAMDETAILS_INBAND_TITLE_KEY) != cleaned_title:
+            self.logger.log(VERBOSE_LOG_LEVEL, "In-band stream title: %s", cleaned_title)
+            streamdetails.data[STREAMDETAILS_INBAND_TITLE_KEY] = cleaned_title
+        return True
+
     def _parse_icy_metadata(self, meta_data: bytes, streamdetails: StreamDetails) -> None:
         """
         Parse ICY metadata and update streamdetails.
@@ -2868,18 +2895,7 @@ class StreamsAudio:
         if not cleaned_stream_title:
             return
 
-        if streamdetails.stream_metadata_update_callback is not None:
-            # The provider owns stream_metadata (and stream_title is a derived view
-            # of it); record the in-band title separately for the provider to consume.
-            if streamdetails.data is None:
-                streamdetails.data = {}
-            if streamdetails.data.get(STREAMDETAILS_INBAND_TITLE_KEY) != cleaned_stream_title:
-                self.logger.log(
-                    VERBOSE_LOG_LEVEL,
-                    "ICY Radio streamtitle (in-band): %s",
-                    cleaned_stream_title,
-                )
-                streamdetails.data[STREAMDETAILS_INBAND_TITLE_KEY] = cleaned_stream_title
+        if self._record_inband_stream_title(streamdetails, cleaned_stream_title):
             return
 
         if cleaned_stream_title == streamdetails.stream_title:
