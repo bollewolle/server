@@ -180,6 +180,9 @@ class LinkPlayPlayer(Player):
 
     def on_native_group_update(self) -> None:
         """Re-publish state after the topology coordinator changed this player's role."""
+        # role/membership are derived outside this player's own attributes, so the
+        # state must be forced to recalculate (e.g. synced_to) even when idle.
+        self.mark_state_dirty()
         self._push_state()
 
     async def async_handle_address_change(

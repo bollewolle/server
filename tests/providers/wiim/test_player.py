@@ -1,6 +1,6 @@
 """Tests for WiiM player provider."""
 
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from music_assistant_models.enums import PlaybackState, PlayerFeature
@@ -745,3 +745,20 @@ class TestSetMembers:
         assert client is not player.make_command_client()  # fresh each call, never cached
         assert not hasattr(player, "_pywiim")
         assert not hasattr(player, "_dmr_device")
+
+    def test_topology_update_marks_state_dirty(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """A coordinator-driven update forces a full recalculation (e.g. synced_to)."""
+        player = WiimPlayer(
+            provider=mock_provider,
+            player_id=f"{PLAYER_ID_PREFIX}{mock_wiim_device.udn}",
+            device=mock_wiim_device,
+        )
+        player.update_state = MagicMock()  # type: ignore[misc,method-assign]
+
+        with patch.object(player, "mark_state_dirty") as mark_dirty:
+            player.on_native_group_update()
+
+        mark_dirty.assert_called_once()
+        player.update_state.assert_called()

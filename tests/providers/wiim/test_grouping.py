@@ -28,6 +28,7 @@ def _make_player(
     ip: str | None = "192.168.1.10",
     command_client: MagicMock | None = None,
     pywiim: MagicMock | None = None,
+    live_role: str = "slave",
 ) -> MagicMock:
     """Build a fake native player exposing exactly the coordinator's needed surface."""
     player = MagicMock()
@@ -40,6 +41,7 @@ def _make_player(
     if command_client is None:
         command_client = MagicMock()
         command_client.get_slaves_info = AsyncMock(return_value=[])
+        command_client.get_device_group_info = AsyncMock(return_value=MagicMock(role=live_role))
     player.make_command_client = MagicMock(return_value=command_client)
     player.on_native_group_update = MagicMock()
     return player
@@ -112,6 +114,30 @@ class TestTopologyResolution:
 
         assert coordinator.role_of(FOLLOWER_ID) == NativeGroupRole.FOLLOWER
         assert coordinator.members_of(FOLLOWER_ID) == []
+
+    async def test_moved_follower_belongs_to_one_group(self) -> None:
+        """
+        A moved follower shows in only one group.
+
+        While it still lingers in its old leader's not-yet-refreshed cached list,
+        the most recently refreshed leader wins so it never appears in two groups.
+        """
+        old_leader = _make_player(LEADER_ID, BACKEND_GENERIC)
+        new_leader = _make_player("wiim_uuid:99999999-8888-7777-6666-555555555555", BACKEND_GENERIC)
+        follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC)
+        coordinator, _ = _make_coordinator(old_leader, new_leader, follower)
+
+        # old leader read the follower first; the new leader read it more recently
+        coordinator.set_leader_slaves(old_leader.player_id, [FOLLOWER_HTTP_UUID])
+        coordinator.set_leader_slaves(new_leader.player_id, [FOLLOWER_HTTP_UUID])
+        coordinator._refreshed_at[old_leader.player_id] = 100.0
+        coordinator._refreshed_at[new_leader.player_id] = 200.0
+        await coordinator.reconcile()
+
+        assert coordinator.leader_of(FOLLOWER_ID) == new_leader.player_id
+        assert coordinator.members_of(new_leader.player_id) == [new_leader.player_id, FOLLOWER_ID]
+        assert coordinator.members_of(old_leader.player_id) == []
+        assert coordinator.role_of(old_leader.player_id) == NativeGroupRole.STANDALONE
 
 
 class TestReconcileNotifications:
@@ -257,7 +283,7 @@ class TestSameBackendGrouping:
     async def test_official_remove_uses_sdk_controller(self) -> None:
         """An official member is ungrouped via the WiiM SDK controller."""
         leader = _make_player(LEADER_ID, BACKEND_OFFICIAL)
-        follower = _make_player(FOLLOWER_ID, BACKEND_OFFICIAL)
+        follower = _make_player(FOLLOWER_ID, BACKEND_OFFICIAL, live_role="solo")
         coordinator, provider = _make_coordinator(leader, follower)
 
         await coordinator.set_members(leader, None, [FOLLOWER_ID])
@@ -265,6 +291,24 @@ class TestSameBackendGrouping:
         provider.wiim_controller.async_ungroup_device.assert_awaited_once_with(
             follower.native_device_udn
         )
+
+    async def test_official_join_no_op_raises(self) -> None:
+        """An SDK join the follower ignored (still solo) surfaces a typed failure."""
+        leader = _make_player(LEADER_ID, BACKEND_OFFICIAL)
+        follower = _make_player(FOLLOWER_ID, BACKEND_OFFICIAL, live_role="solo")
+        coordinator, _ = _make_coordinator(leader, follower)
+
+        with pytest.raises(PlayerCommandFailed):
+            await coordinator.set_members(leader, [FOLLOWER_ID], None)
+
+    async def test_official_leave_no_op_raises(self) -> None:
+        """An SDK ungroup the follower ignored (still slave) surfaces a typed failure."""
+        leader = _make_player(LEADER_ID, BACKEND_OFFICIAL)
+        follower = _make_player(FOLLOWER_ID, BACKEND_OFFICIAL, live_role="slave")
+        coordinator, _ = _make_coordinator(leader, follower)
+
+        with pytest.raises(PlayerCommandFailed):
+            await coordinator.set_members(leader, None, [FOLLOWER_ID])
 
     async def test_official_join_failure_raises_typed(self) -> None:
         """An SDK error (WiimException, not pywiim's) is mapped to PlayerCommandFailed."""

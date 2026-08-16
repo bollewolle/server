@@ -219,14 +219,30 @@ class NativeGroupCoordinator:
             if resolved:
                 candidate_members[leader_id] = resolved
 
+        # a follower can be claimed by only one leader: while a moved device's old
+        # leader still has it in its (not-yet-refreshed) cached list, the most
+        # recently refreshed leader wins so one player never shows in two groups.
+        # Ties break on the leader id so the winner is fully deterministic.
+        owner: dict[str, str] = {}
+        for leader_id, resolved in candidate_members.items():
+            leader_key = (self._refreshed_at.get(leader_id, 0.0), leader_id)
+            for member_id in resolved:
+                incumbent = owner.get(member_id)
+                if incumbent is None or leader_key > (
+                    self._refreshed_at.get(incumbent, 0.0),
+                    incumbent,
+                ):
+                    owner[member_id] = leader_id
+
         # a device that is itself another leader's follower cannot also be a leader;
         # its own (stale) slave list is ignored so nested/ghost groups never form.
-        followers = {member_id for members in candidate_members.values() for member_id in members}
-        members: dict[str, list[str]] = {
-            leader_id: [leader_id, *resolved]
-            for leader_id, resolved in candidate_members.items()
-            if leader_id not in followers
-        }
+        members: dict[str, list[str]] = {}
+        for leader_id, resolved in candidate_members.items():
+            if leader_id in owner:
+                continue
+            owned = [member_id for member_id in resolved if owner.get(member_id) == leader_id]
+            if owned:
+                members[leader_id] = [leader_id, *owned]
         reverse: dict[str, str] = {
             member_id: leader_id
             for leader_id, group in members.items()
@@ -290,6 +306,8 @@ class NativeGroupCoordinator:
             await self._provider.wiim_controller.async_join_group(leader_udn, [member_udn])
         except WiimException as err:
             raise PlayerCommandFailed(f"Failed to group {member.player_id}: {err}") from err
+        # the SDK only sends the command; confirm the follower actually joined
+        await self._verify_live_role(member.make_command_client(), member, expect_slave=True)
 
     async def _official_leave(self, member: NativePlayer) -> None:
         """Remove an official player from its group through the WiiM SDK controller."""
@@ -298,6 +316,7 @@ class NativeGroupCoordinator:
             await self._provider.wiim_controller.async_ungroup_device(member_udn)
         except WiimException as err:
             raise PlayerCommandFailed(f"Failed to ungroup {member.player_id}: {err}") from err
+        await self._verify_live_role(member.make_command_client(), member, expect_slave=False)
 
     async def _generic_join(self, leader: NativePlayer, member: NativePlayer) -> None:
         """Join two generic players through the pywiim high-level group API."""

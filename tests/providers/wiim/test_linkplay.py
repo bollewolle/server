@@ -659,6 +659,17 @@ class TestGrouping:
         # the low-level command client is reused, never recreated
         assert player.make_command_client() is mock_pywiim_player.client
 
+    def test_topology_update_marks_state_dirty(
+        self, mock_provider: MagicMock, mock_pywiim_player: MagicMock, mock_upnp_device: MagicMock
+    ) -> None:
+        """A coordinator-driven update forces a full recalculation (e.g. synced_to)."""
+        player = _make_player(mock_provider, mock_pywiim_player, mock_upnp_device)
+
+        with patch.object(player, "mark_state_dirty") as mark_dirty:
+            player.on_native_group_update()
+
+        mark_dirty.assert_called_once()
+
 
 class TestTopologyFeeder:
     """The generic leader feeds its raw slave list to the coordinator, not resolve it."""
