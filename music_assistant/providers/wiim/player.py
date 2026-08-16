@@ -11,6 +11,7 @@ from music_assistant_models.player import DeviceInfo
 from pywiim import WiiMClient
 from wiim import PlayingStatus, WiimDevice
 from wiim.exceptions import WiimException
+from wiim.models import WiimGroupRole
 
 from music_assistant.constants import (
     EXTERNAL_PAUSE_IDLE_TIMEOUT,
@@ -405,6 +406,10 @@ class WiimPlayer(Player):
         self._attr_volume_muted = self.device.is_muted
 
         # The coordinator is the single native topology authority across both backends.
+        # Feed the SDK's own view as the self-follower fallback so an official device
+        # following any leader is still recognised even before a leader lists it.
+        snapshot = self._wiim_controller.get_group_snapshot(self.device.udn)
+        self._native_groups.set_self_role(self.player_id, snapshot.role == WiimGroupRole.FOLLOWER)
         if self._native_groups.role_of(self.player_id) == NativeGroupRole.FOLLOWER:
             # Following a leader (possibly a generic one): MA derives playback from the
             # leader, so this player publishes only its own volume/mute here.

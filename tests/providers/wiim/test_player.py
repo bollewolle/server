@@ -11,6 +11,7 @@ from wiim.exceptions import (
     WiimInvalidDataException,
     WiimRequestException,
 )
+from wiim.models import WiimGroupRole
 
 from music_assistant.models.player import PlayerMedia
 from music_assistant.providers.wiim.constants import PLAYER_ID_PREFIX, SOURCE_NETWORK
@@ -762,3 +763,22 @@ class TestSetMembers:
 
         mark_dirty.assert_called_once()
         player.update_state.assert_called()
+
+    def test_official_feeds_self_reported_follower_role(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """The SDK's own follower view is fed as the self-follower fallback signal."""
+        snapshot = mock_provider.wiim_controller.get_group_snapshot.return_value
+        snapshot.role = WiimGroupRole.FOLLOWER
+        player = WiimPlayer(
+            provider=mock_provider,
+            player_id=f"{PLAYER_ID_PREFIX}{mock_wiim_device.udn}",
+            device=mock_wiim_device,
+        )
+        player.update_state = MagicMock()  # type: ignore[misc,method-assign]
+
+        player._update_ma_state_from_sdk_cache()
+
+        mock_provider.native_groups.set_self_role.assert_called_with(
+            f"{PLAYER_ID_PREFIX}{mock_wiim_device.udn}", True
+        )

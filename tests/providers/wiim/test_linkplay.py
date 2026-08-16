@@ -708,6 +708,18 @@ class TestTopologyFeeder:
         mock_provider.native_groups.set_leader_slaves.assert_called_once_with(EDIFIER_PLAYER_ID, [])
         mock_pywiim_player.client.get_slaves_info.assert_not_called()
 
+    async def test_feeds_self_reported_follower_role(
+        self, mock_provider: MagicMock, mock_pywiim_player: MagicMock, mock_upnp_device: MagicMock
+    ) -> None:
+        """The device's own is_slave is fed so an unmanaged-leader follower is known."""
+        mock_pywiim_player.is_master = False
+        mock_pywiim_player.is_slave = True
+        player = _make_player(mock_provider, mock_pywiim_player, mock_upnp_device)
+
+        await player._feed_native_topology()
+
+        mock_provider.native_groups.set_self_role.assert_called_once_with(EDIFIER_PLAYER_ID, True)
+
     async def test_unchanged_list_skips_reconcile(
         self, mock_provider: MagicMock, mock_pywiim_player: MagicMock, mock_upnp_device: MagicMock
     ) -> None:

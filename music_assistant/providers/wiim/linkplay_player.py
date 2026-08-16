@@ -410,6 +410,9 @@ class LinkPlayPlayer(Player):
         else:
             # followers and solo players never manage members themselves
             raw = []
+        # a generic device physically following a leader MA has not discovered still
+        # knows it is grouped: feed that so its state/grouping stay suppressed.
+        self._native_groups.set_self_role(self.player_id, self._pywiim.is_slave)
         if self._native_groups.set_leader_slaves(self.player_id, raw):
             await self._native_groups.reconcile()
 
