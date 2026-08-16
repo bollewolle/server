@@ -19,10 +19,6 @@ COVER_BASE_URL = "https://img.radioparadise.com"
 # How often the player queue calls back into _update_stream_metadata while a stream is active.
 STREAM_METADATA_UPDATE_INTERVAL = 10
 
-# Minimum seconds between play API lookups for the same unresolved in-band title
-# (station breaks, or the API serving a stale/future block around a rotation).
-BLOCK_LOOKUP_RETRY_INTERVAL = 30
-
 # Per-request timeout for Radio Paradise API calls.
 API_TIMEOUT = aiohttp.ClientTimeout(total=10)
 

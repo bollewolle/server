@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -25,7 +24,6 @@ from music_assistant.models.music_provider import MusicProvider
 from . import parsers
 from .constants import (
     API_TIMEOUT,
-    BLOCK_LOOKUP_RETRY_INTERVAL,
     NOWPLAYING_API_URL,
     PLAY_API_URL,
     RADIO_PARADISE_CHANNELS,
@@ -233,10 +231,6 @@ class RadioParadiseProvider(MusicProvider):
                 "next": get_next_song(block["song"], song),
                 "block_data": block,
             }
-        last_title, last_attempt = data.get("last_block_lookup", (None, 0.0))
-        if last_title == icy_title and (time.time() - last_attempt) < BLOCK_LOOKUP_RETRY_INTERVAL:
-            return None  # recent lookup for this title failed; back off
-        data["last_block_lookup"] = (icy_title, time.time())
         fresh = await self._fetch_json(f"{PLAY_API_URL}{channel_id}", channel_id)
         if not fresh or "song" not in fresh:
             return None

@@ -144,10 +144,10 @@ async def test_block_refetch_is_validated_and_cached(provider: RadioParadiseProv
     assert sd.stream_metadata.title == "Good to Be"
 
 
-async def test_unmatched_title_shows_verbatim_and_backs_off(
+async def test_unmatched_title_shows_verbatim_and_retries(
     provider: RadioParadiseProvider,
 ) -> None:
-    """A title missing from a (stale/wobbling) block shows verbatim; lookups back off."""
+    """A title missing from a (stale/wobbling) block shows verbatim; lookups keep retrying."""
     sd = _stream_details()
     sd.data = {
         "block_data": _block(),
@@ -162,10 +162,10 @@ async def test_unmatched_title_shows_verbatim_and_backs_off(
     assert sd.stream_metadata.title == "Madrugada - This Old House"
     assert sd.stream_metadata.artist is None
 
-    # Second tick with the same unmatched title: no re-fetch, no re-publish.
+    # Second tick with the same unmatched title: re-fetch, but no re-publish.
     sd.stream_metadata = None
     await provider._update_stream_metadata(sd, 10)
-    provider._fetch_json.assert_awaited_once()
+    assert provider._fetch_json.await_count == 2
     assert sd.stream_metadata is None
 
 
