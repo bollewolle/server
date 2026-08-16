@@ -45,6 +45,7 @@ def _follower_client(
     """
     client = MagicMock()
     client.get_device_group_info = AsyncMock(side_effect=list(group_infos))
+    client.get_device_info_model = AsyncMock(return_value=MagicMock())
     client.join_slave = AsyncMock(side_effect=join_slave_error)
     client.leave_group = AsyncMock(side_effect=leave_error)
     return client
@@ -74,9 +75,17 @@ def _make_player(
         command_client.get_device_group_info = AsyncMock(
             return_value=MagicMock(role=live_role, master_uuid=live_master, slave_uuids=[])
         )
+        command_client.get_device_info_model = AsyncMock(return_value=MagicMock())
     player.make_command_client = MagicMock(return_value=command_client)
     player.on_native_group_update = MagicMock()
     return player
+
+
+@pytest.fixture(autouse=True)
+def _fast_membership_verify(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Collapse the grouping verification retry to a single immediate check in tests."""
+    monkeypatch.setattr("music_assistant.providers.wiim.grouping.VERIFY_MAX_WAIT", 0.0)
+    monkeypatch.setattr("music_assistant.providers.wiim.grouping.VERIFY_POLL_INTERVAL", 0.0)
 
 
 def _make_coordinator(*players: MagicMock) -> tuple[NativeGroupCoordinator, MagicMock]:
@@ -555,7 +564,8 @@ class TestMixedGrouping:
 
         await coordinator.set_members(leader, [FOLLOWER_ID], None)
 
-        member_client.join_slave.assert_awaited_once_with(leader.native_ip)
+        member_client.join_slave.assert_awaited_once()
+        assert member_client.join_slave.await_args.args[0] == leader.native_ip
         member_client.close.assert_not_called()
 
     async def test_mixed_remove_uses_low_level_leave(self) -> None:
@@ -579,7 +589,8 @@ class TestMixedGrouping:
 
         await coordinator.set_members(leader, [FOLLOWER_ID], None)
 
-        member_client.join_slave.assert_awaited_once_with("192.168.1.30")
+        member_client.join_slave.assert_awaited_once()
+        assert member_client.join_slave.await_args.args[0] == "192.168.1.30"
         member_client.close.assert_not_called()
 
     async def test_mixed_join_no_op_raises(self) -> None:
@@ -625,6 +636,36 @@ class TestMixedGrouping:
             await coordinator.set_members(leader, [FOLLOWER_ID], None)
         assert isinstance(exc_info.value.__cause__, WiiMError)
 
+    async def test_mixed_join_passes_leader_device_info(self) -> None:
+        """The leader's device info is passed so pywiim can pick the join mode."""
+        leader_info = MagicMock()
+        leader_client = MagicMock()
+        leader_client.get_device_group_info = AsyncMock(return_value=_ginfo("solo", None))
+        leader_client.get_device_info_model = AsyncMock(return_value=leader_info)
+        member_client = _follower_client(_ginfo("slave"))
+        leader = _make_player(
+            LEADER_ID, BACKEND_OFFICIAL, ip="192.168.1.20", command_client=leader_client
+        )
+        follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC, command_client=member_client)
+        coordinator, _ = _make_coordinator(leader, follower)
+
+        await coordinator.set_members(leader, [FOLLOWER_ID], None)
+
+        assert member_client.join_slave.await_args.kwargs["master_device_info"] is leader_info
+
+    async def test_join_waits_for_role_to_propagate(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A join whose role propagates a moment later is not declared a no-op."""
+        monkeypatch.setattr("music_assistant.providers.wiim.grouping.VERIFY_MAX_WAIT", 5.0)
+        # first read still shows solo, second read shows the settled slave role
+        member_client = _follower_client(_ginfo("solo", None), _ginfo("slave"))
+        leader = _make_player(LEADER_ID, BACKEND_OFFICIAL, ip="192.168.1.20")
+        follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC, command_client=member_client)
+        coordinator, _ = _make_coordinator(leader, follower)
+
+        await coordinator.set_members(leader, [FOLLOWER_ID], None)
+
+        assert member_client.get_device_group_info.await_count == 2
+
 
 class TestSetMembersLifecycle:
     """set_members always refreshes the leader's topology, even after a failure."""
@@ -647,6 +688,7 @@ class TestSetMembersLifecycle:
         """A failed command still refreshes the leader topology before propagating."""
         client = MagicMock()
         client.get_device_group_info = AsyncMock(return_value=_ginfo("solo", None))
+        client.get_device_info_model = AsyncMock(return_value=MagicMock())
         leader = _make_player(LEADER_ID, BACKEND_OFFICIAL, command_client=client)
         member_client = _follower_client(join_slave_error=WiiMError("boom"))
         follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC, command_client=member_client)

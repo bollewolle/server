@@ -16,7 +16,7 @@ from .helpers import match_slave_uuid_to_player_id
 
 if TYPE_CHECKING:
     from pywiim import WiiMClient
-    from pywiim.models import DeviceGroupInfo
+    from pywiim.models import DeviceGroupInfo, DeviceInfo
 
     from .linkplay_player import LinkPlayPlayer
     from .player import WiimPlayer
@@ -29,6 +29,12 @@ if TYPE_CHECKING:
 # poll; forced refreshes (grouping commands, RenderingControl slave events, moves)
 # bypass the TTL so a real change is never delayed by it.
 OFFICIAL_SLAVE_TTL = 60.0
+
+# A device accepts a grouping command before its role has propagated, so membership
+# is polled up to this long (covering router-based ~1s and legacy Wi-Fi Direct ~10s
+# propagation) before a still-mismatched role is declared a no-op.
+VERIFY_MAX_WAIT = 10.0
+VERIFY_POLL_INTERVAL = 1.0
 
 # Registration/availability announcements are coalesced into a single IO-free
 # reconcile so a burst of them heals discovery-order misses just once.
@@ -349,8 +355,11 @@ class NativeGroupCoordinator:
                 raise PlayerCommandFailed(
                     f"Cannot group {member.player_id}: leader address unknown"
                 )
+            # pass the leader's device info so pywiim selects the right join mode
+            # (router-based for modern devices, Wi-Fi Direct for legacy masters)
+            leader_info = await self._leader_device_info(leader)
             try:
-                await client.join_slave(leader_ip)
+                await client.join_slave(leader_ip, master_device_info=leader_info)
             except WiiMError as err:
                 raise PlayerCommandFailed(f"Failed to group {member.player_id}: {err}") from err
         await self._verify_membership(client, leader, member, joined=True)
@@ -407,27 +416,49 @@ class NativeGroupCoordinator:
         """
         Confirm a grouping op took effect against the follower's live group state.
 
-        A role of ``slave`` alone is not enough: the follower must belong to the
-        leader the command targeted, so a device already grouped elsewhere never
-        counts as a successful join and is never reported as removed by mistake.
+        A device accepts a grouping command before its role has propagated, so the
+        live role is polled until it matches (or a bounded timeout elapses). A role
+        of ``slave`` alone is not enough: the follower must belong to the leader the
+        command targeted, so a device already grouped elsewhere never counts as a
+        successful join and is never reported as removed by mistake.
 
         :param client: The member's command client.
         :param leader: The leader the command targeted.
         :param member: The player whose membership was expected to change.
         :param joined: Whether the member was expected to join (True) or leave.
         """
-        info = await self._read_group_info(client, member)
-        under_leader = info.role == "slave" and await self._live_leader_matches(
-            info, leader, member
+        deadline = time.monotonic() + VERIFY_MAX_WAIT
+        while True:
+            info = await self._read_group_info(client, member)
+            under_leader = info.role == "slave" and await self._live_leader_matches(
+                info, leader, member
+            )
+            if under_leader == joined:
+                return
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(VERIFY_POLL_INTERVAL)
+        verb = "join" if joined else "leave"
+        raise PlayerCommandFailed(
+            f"{member.player_id} did not {verb} the group led by {leader.player_id}"
         )
-        if joined and not under_leader:
-            raise PlayerCommandFailed(
-                f"{member.player_id} did not join the group led by {leader.player_id}"
+
+    async def _leader_device_info(self, leader: NativePlayer) -> DeviceInfo | None:
+        """
+        Read a leader's device info for join-mode selection, best-effort.
+
+        A failed read falls back to router-based grouping (device info None), which
+        is correct for modern devices; only legacy Wi-Fi Direct masters need it.
+
+        :param leader: The leader a follower is being joined to.
+        """
+        try:
+            return await leader.make_command_client().get_device_info_model()
+        except WiiMError as err:
+            self._provider.logger.debug(
+                "Could not read device info for leader %s: %s", leader.player_id, err
             )
-        if not joined and under_leader:
-            raise PlayerCommandFailed(
-                f"{member.player_id} did not leave the group led by {leader.player_id}"
-            )
+            return None
 
     async def _live_leader_matches(
         self, info: DeviceGroupInfo, leader: NativePlayer, member: NativePlayer
