@@ -255,6 +255,21 @@ class TestReconcileNotifications:
         assert coordinator.role_of(FOLLOWER_ID) == NativeGroupRole.STANDALONE
         assert coordinator.role_of(LEADER_ID) == NativeGroupRole.STANDALONE
 
+    async def test_leaders_notified_before_followers(self) -> None:
+        """A follower reads its leader's cached members, so the leader publishes first."""
+        order: list[str] = []
+        leader = _make_player(LEADER_ID, BACKEND_GENERIC)
+        follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC)
+        leader.on_native_group_update = MagicMock(side_effect=lambda: order.append("leader"))
+        follower.on_native_group_update = MagicMock(side_effect=lambda: order.append("follower"))
+        # register the follower first so the natural iteration order would notify it first
+        coordinator, _ = _make_coordinator(follower, leader)
+
+        coordinator.set_leader_slaves(LEADER_ID, [FOLLOWER_HTTP_UUID])
+        await coordinator.reconcile()
+
+        assert order == ["leader", "follower"]
+
 
 class TestSelfHealing:
     """Topology heals as players register and as the slow TTL elapses."""
@@ -1116,3 +1131,63 @@ class TestConcurrentRefresh:
 
         assert client.get_device_group_info.await_count == 2
         assert concurrency["max"] == 1  # the reads never overlapped
+
+
+class TestCommandSerialization:
+    """Grouping commands are serialized so concurrent moves cannot interleave."""
+
+    async def test_concurrent_commands_do_not_interleave(self) -> None:
+        """A second command waits for the first to finish its whole sequence."""
+        other_leader_id = "wiim_uuid:22222222-3333-4444-5555-666666666666"
+        other_follower_http = "C1B2C3D4E5F6A7B8C9D0E1F2"
+        other_follower_id = "wiim_uuid:C1B2C3D4-E5F6-A7B8-C9D0-E1F2C1B2C3D4"
+        gate = asyncio.Event()
+        order: list[str] = []
+
+        slaves_a: list[str] = []
+        member_a_client = MagicMock()
+
+        async def _join_a(*_args: object, **_kwargs: object) -> None:
+            order.append("a")
+            await gate.wait()  # hold the first command mid-sequence
+            slaves_a.append(FOLLOWER_HTTP_UUID)
+
+        member_a_client.join_slave = AsyncMock(side_effect=_join_a)
+
+        slaves_b: list[str] = []
+        member_b_client = MagicMock()
+
+        async def _join_b(*_args: object, **_kwargs: object) -> None:
+            order.append("b")
+            slaves_b.append(other_follower_http)
+
+        member_b_client.join_slave = AsyncMock(side_effect=_join_b)
+
+        leader_a = _make_player(
+            LEADER_ID, BACKEND_OFFICIAL, ip="192.168.1.20", command_client=_leader_client(slaves_a)
+        )
+        member_a = _make_player(FOLLOWER_ID, BACKEND_GENERIC, command_client=member_a_client)
+        leader_b = _make_player(
+            other_leader_id,
+            BACKEND_OFFICIAL,
+            ip="192.168.1.21",
+            command_client=_leader_client(slaves_b),
+        )
+        member_b = _make_player(other_follower_id, BACKEND_GENERIC, command_client=member_b_client)
+        coordinator, _ = _make_coordinator(leader_a, member_a, leader_b, member_b)
+
+        task_a = asyncio.create_task(coordinator.set_members(leader_a, [FOLLOWER_ID], None))
+        for _ in range(50):
+            await asyncio.sleep(0)
+            if order == ["a"]:
+                break
+        assert order == ["a"]  # the first command is mid-sequence, holding the lock
+
+        task_b = asyncio.create_task(coordinator.set_members(leader_b, [other_follower_id], None))
+        for _ in range(50):
+            await asyncio.sleep(0)
+        assert order == ["a"]  # the second command is blocked behind the first
+
+        gate.set()
+        await asyncio.gather(task_a, task_b)
+        assert order == ["a", "b"]  # only after the first finished did the second run

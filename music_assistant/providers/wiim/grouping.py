@@ -69,6 +69,9 @@ class NativeGroupCoordinator:
         self._provider = provider
         self._mass = provider.mass
         self._lock = asyncio.Lock()
+        # serializes grouping commands so concurrent moves targeting the same member
+        # from different leaders cannot interleave their check/mutate/verify phases
+        self._command_lock = asyncio.Lock()
         # leader player_id -> raw slave uuids from its last successful topology read
         self._raw_slaves: dict[str, list[str]] = {}
         self._refreshed_at: dict[str, float] = {}
@@ -237,6 +240,19 @@ class NativeGroupCoordinator:
         :param player_ids_to_add: Player ids to join to this leader's group.
         :param player_ids_to_remove: Player ids to remove from this leader's group.
         """
+        # core only locks the command's own leader, so serialize here: a concurrent
+        # move of the same member under a different leader must not interleave with
+        # this command's live check, mutation and verification.
+        async with self._command_lock:
+            await self._apply_members(leader, player_ids_to_add, player_ids_to_remove)
+
+    async def _apply_members(
+        self,
+        leader: NativePlayer,
+        player_ids_to_add: list[str] | None,
+        player_ids_to_remove: list[str] | None,
+    ) -> None:
+        """Run the add/remove grouping operations for a leader (caller holds the lock)."""
         try:
             for member_id in player_ids_to_add or []:
                 await self._join(leader, self._require_member(member_id))
@@ -337,6 +353,9 @@ class NativeGroupCoordinator:
         ]
         # atomic swap: readers between awaits always see one consistent snapshot
         self._members, self._reverse, self._role = members, reverse, role
+        # notify leaders before their followers: a follower's synced_to reads its
+        # leader's cached group_members, so the leader must publish its new list first.
+        changed.sort(key=lambda player: role[player.player_id] != NativeGroupRole.LEADER)
         for player in changed:
             player.on_native_group_update()
 
@@ -393,7 +412,7 @@ class NativeGroupCoordinator:
             # a member that leads its own group, so dissolve that group first: otherwise
             # its followers are orphaned once the member becomes this leader's follower.
             if followers := [m for m in self.members_of(member.player_id) if m != member.player_id]:
-                await self.set_members(member, None, followers)
+                await self._apply_members(member, None, followers)
             try:
                 await member.make_command_client().join_slave(
                     leader_ip, master_device_info=leader_info
