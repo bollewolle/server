@@ -2854,7 +2854,13 @@ class StreamsAudio:
         if streamdetails.data is None:
             streamdetails.data = {}
         if streamdetails.data.get(STREAMDETAILS_INBAND_TITLE_KEY) != cleaned_title:
-            self.logger.log(VERBOSE_LOG_LEVEL, "In-band stream title: %s", cleaned_title)
+            # occupancy approximates how far this detection leads audible playback
+            buffer = streamdetails.buffer
+            self.logger.debug(
+                "In-band stream title: %s (buffer occupancy: %ss)",
+                cleaned_title,
+                buffer.size_seconds if buffer is not None else "unknown",
+            )
             streamdetails.data[STREAMDETAILS_INBAND_TITLE_KEY] = cleaned_title
         return True
 
