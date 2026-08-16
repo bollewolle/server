@@ -15,8 +15,7 @@ from .constants import BACKEND_GENERIC, BACKEND_OFFICIAL
 from .helpers import match_slave_uuid_to_player_id
 
 if TYPE_CHECKING:
-    from pywiim import WiiMClient
-    from pywiim.models import DeviceGroupInfo, DeviceInfo
+    from pywiim.models import DeviceInfo
 
     from .linkplay_player import LinkPlayPlayer
     from .player import WiimPlayer
@@ -339,7 +338,6 @@ class NativeGroupCoordinator:
 
     async def _join(self, leader: NativePlayer, member: NativePlayer) -> None:
         """Join a member to a leader over the correct backend path and verify it."""
-        client = member.make_command_client()
         if leader.native_backend == BACKEND_OFFICIAL and member.native_backend == BACKEND_OFFICIAL:
             leader_udn = cast("WiimPlayer", leader).native_device_udn
             member_udn = cast("WiimPlayer", member).native_device_udn
@@ -363,26 +361,26 @@ class NativeGroupCoordinator:
             # (router-based for modern devices, Wi-Fi Direct for legacy masters)
             leader_info = await self._leader_device_info(leader)
             try:
-                await client.join_slave(leader_ip, master_device_info=leader_info)
+                await member.make_command_client().join_slave(
+                    leader_ip, master_device_info=leader_info
+                )
             except WiiMError as err:
                 raise PlayerCommandFailed(f"Failed to group {member.player_id}: {err}") from err
-        await self._verify_membership(client, leader, member, joined=True)
+        await self._verify_membership(leader, member, joined=True)
 
     async def _leave(self, leader: NativePlayer, member: NativePlayer) -> None:
         """Remove a member from a leader over the correct backend path and verify it."""
-        client = member.make_command_client()
-        info = await self._read_group_info(client, member)
-        if info.role != "slave":
-            # already solo / not grouped: nothing to detach (idempotent success)
-            return
-        if not await self._live_leader_matches(info, leader, member):
-            # the device is live-grouped under a different leader than the one that
-            # issued the command; never detach another leader's follower on stale data.
+        # confirm, from the leader's own live slave list, that the member is currently
+        # this leader's follower. A member that is solo or grouped under a different
+        # leader is not detached (idempotent), so another leader's follower is safe.
+        if not await self.refresh_leader(leader, force=True):
             raise PlayerCommandFailed(
-                f"{member.player_id} is grouped under a different leader; refusing to detach"
+                f"Could not read the group state of leader {leader.player_id}"
             )
+        if member.player_id not in self.members_of(leader.player_id):
+            return
         if leader.native_backend == BACKEND_OFFICIAL and member.native_backend == BACKEND_OFFICIAL:
-            await self._official_detach(client, leader, member)
+            await self._official_detach(leader, member)
         elif leader.native_backend == BACKEND_GENERIC and member.native_backend == BACKEND_GENERIC:
             try:
                 await cast("LinkPlayPlayer", member).native_pywiim.leave_group()
@@ -390,14 +388,12 @@ class NativeGroupCoordinator:
                 raise PlayerCommandFailed(f"Failed to ungroup {member.player_id}: {err}") from err
         else:
             try:
-                await client.leave_group()
+                await member.make_command_client().leave_group()
             except WiiMError as err:
                 raise PlayerCommandFailed(f"Failed to ungroup {member.player_id}: {err}") from err
-        await self._verify_membership(client, leader, member, joined=False)
+        await self._verify_membership(leader, member, joined=False)
 
-    async def _official_detach(
-        self, client: WiiMClient, leader: NativePlayer, member: NativePlayer
-    ) -> None:
+    async def _official_detach(self, leader: NativePlayer, member: NativePlayer) -> None:
         """Ungroup an official follower via the SDK, falling back to a low-level leave."""
         member_udn = cast("WiimPlayer", member).native_device_udn
         try:
@@ -405,39 +401,40 @@ class NativeGroupCoordinator:
         except WiimException as err:
             raise PlayerCommandFailed(f"Failed to ungroup {member.player_id}: {err}") from err
         # the SDK ungroups from its own managed cache and can silently no-op on a
-        # recovered/external group; if the follower is still live-grouped under this
-        # leader, issue the real low-level follower leave (as the mixed path does).
-        info = await self._read_group_info(client, member)
-        if info.role == "slave" and await self._live_leader_matches(info, leader, member):
+        # recovered/external group; if the leader still lists the follower, issue the
+        # real low-level follower leave (as the mixed path does).
+        if await self.refresh_leader(leader, force=True) and member.player_id in self.members_of(
+            leader.player_id
+        ):
             try:
-                await client.leave_group()
+                await member.make_command_client().leave_group()
             except WiiMError as err:
                 raise PlayerCommandFailed(f"Failed to ungroup {member.player_id}: {err}") from err
 
     async def _verify_membership(
-        self, client: WiiMClient, leader: NativePlayer, member: NativePlayer, *, joined: bool
+        self, leader: NativePlayer, member: NativePlayer, *, joined: bool
     ) -> None:
         """
-        Confirm a grouping op took effect against the follower's live group state.
+        Confirm a grouping op took effect against the leader's own live slave list.
 
-        A device accepts a grouping command before its role has propagated, so the
-        live role is polled until it matches (or a bounded timeout elapses). A role
-        of ``slave`` alone is not enough: the follower must belong to the leader the
-        command targeted, so a device already grouped elsewhere never counts as a
-        successful join and is never reported as removed by mistake.
+        Verification is leader-side because a legacy Wi-Fi Direct follower moves onto
+        the leader's private network and is unreachable from the LAN, while the leader
+        always reports its slaves. A device accepts a grouping command before its role
+        has propagated, so the leader's list is polled until it matches (or a bounded
+        timeout elapses); a failed read fails closed.
 
-        :param client: The member's command client.
         :param leader: The leader the command targeted.
         :param member: The player whose membership was expected to change.
         :param joined: Whether the member was expected to join (True) or leave.
         """
         deadline = time.monotonic() + VERIFY_MAX_WAIT
         while True:
-            info = await self._read_group_info(client, member)
-            under_leader = info.role == "slave" and await self._live_leader_matches(
-                info, leader, member
-            )
-            if under_leader == joined:
+            if not await self.refresh_leader(leader, force=True):
+                raise PlayerCommandFailed(
+                    f"Could not confirm grouping of {member.player_id}: "
+                    f"no fresh topology for leader {leader.player_id}"
+                )
+            if (member.player_id in self.members_of(leader.player_id)) == joined:
                 return
             if time.monotonic() >= deadline:
                 break
@@ -463,39 +460,3 @@ class NativeGroupCoordinator:
                 "Could not read device info for leader %s: %s", leader.player_id, err
             )
             return None
-
-    async def _live_leader_matches(
-        self, info: DeviceGroupInfo, leader: NativePlayer, member: NativePlayer
-    ) -> bool:
-        """
-        Return whether a follower's live group state points at the given leader.
-
-        Uses the follower-reported master uuid when present; when the firmware omits
-        it, force-reads the leader's slave list and checks the member appears in it.
-
-        :param info: The follower's live ``DeviceGroupInfo``.
-        :param leader: The leader the membership is expected to point at.
-        :param member: The follower being checked.
-        """
-        if master_uuid := info.master_uuid:
-            return (
-                match_slave_uuid_to_player_id(master_uuid, (leader.player_id,)) == leader.player_id
-            )
-        # firmware did not report the master uuid: prove it from the leader's list, but
-        # only trust a genuinely fresh read — a retained stale list must not confirm
-        # membership, so a failed refresh fails the verification closed.
-        if not await self.refresh_leader(leader, force=True):
-            raise PlayerCommandFailed(
-                f"Could not confirm {member.player_id} is grouped with {leader.player_id}: "
-                "no fresh topology available"
-            )
-        return member.player_id in self.members_of(leader.player_id)
-
-    async def _read_group_info(self, client: WiiMClient, member: NativePlayer) -> DeviceGroupInfo:
-        """Read a follower's live group state, raising a typed error on failure."""
-        try:
-            return await client.get_device_group_info()
-        except WiiMError as err:
-            raise PlayerCommandFailed(
-                f"Could not read group state of {member.player_id}: {err}"
-            ) from err

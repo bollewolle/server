@@ -676,95 +676,21 @@ class TestGrouping:
 
 
 class TestTopologyFeeder:
-    """The generic leader feeds its raw slave list to the coordinator, not resolve it."""
+    """The generic poll routes topology through the coordinator's serialized refresh."""
 
-    async def test_master_feeds_raw_slave_uuids(
+    async def test_refresh_state_routes_topology_through_coordinator(
         self, mock_provider: MagicMock, mock_pywiim_player: MagicMock, mock_upnp_device: MagicMock
     ) -> None:
-        """A master pushes the exact slave uuids it read and triggers a reconcile."""
-        mock_pywiim_player.is_master = True
-        mock_pywiim_player.client.get_slaves_info = AsyncMock(
-            return_value=[
-                {"uuid": "A1B2C3D4E5F6A7B8C9D0E1F2", "ip": "192.168.1.51"},
-                {"not_a_dict": True},
-                {"ip": "192.168.1.52"},  # missing uuid, skipped
-            ]
-        )
-        mock_provider.native_groups.set_leader_slaves.return_value = True
-        leader = _make_player(mock_provider, mock_pywiim_player, mock_upnp_device)
+        """_refresh_state reads topology via refresh_leader, not its own slave read."""
+        player = _make_player(mock_provider, mock_pywiim_player, mock_upnp_device)
+        player.update_state = MagicMock()  # type: ignore[misc,method-assign]
+        player._push_state = MagicMock()  # type: ignore[method-assign]
 
-        await leader._feed_native_topology()
+        await player._refresh_state()
 
-        mock_provider.native_groups.set_leader_slaves.assert_called_once_with(
-            EDIFIER_PLAYER_ID, ["A1B2C3D4E5F6A7B8C9D0E1F2"]
-        )
-        mock_provider.native_groups.reconcile.assert_awaited_once()
-
-    async def test_solo_feeds_empty_list(
-        self, mock_provider: MagicMock, mock_pywiim_player: MagicMock, mock_upnp_device: MagicMock
-    ) -> None:
-        """A non-master feeds an empty list without reading a slave list."""
-        mock_pywiim_player.is_master = False
-        leader = _make_player(mock_provider, mock_pywiim_player, mock_upnp_device)
-
-        await leader._feed_native_topology()
-
-        mock_provider.native_groups.set_leader_slaves.assert_called_once_with(EDIFIER_PLAYER_ID, [])
+        mock_provider.native_groups.refresh_leader.assert_awaited_once_with(player)
+        # the player no longer reads/resolves the slave list itself
         mock_pywiim_player.client.get_slaves_info.assert_not_called()
-
-    async def test_feeds_self_reported_follower_role(
-        self, mock_provider: MagicMock, mock_pywiim_player: MagicMock, mock_upnp_device: MagicMock
-    ) -> None:
-        """The device's own is_slave is fed so an unmanaged-leader follower is known."""
-        mock_pywiim_player.is_master = False
-        mock_pywiim_player.is_slave = True
-        player = _make_player(mock_provider, mock_pywiim_player, mock_upnp_device)
-
-        await player._feed_native_topology()
-
-        mock_provider.native_groups.set_self_role.assert_called_once_with(EDIFIER_PLAYER_ID, True)
-
-    async def test_self_role_recorded_before_a_failing_slave_read(
-        self, mock_provider: MagicMock, mock_pywiim_player: MagicMock, mock_upnp_device: MagicMock
-    ) -> None:
-        """A former follower becoming leader clears its self-role even if the read fails."""
-        # now a master (no longer a follower), but the first slave-list read fails
-        mock_pywiim_player.is_master = True
-        mock_pywiim_player.is_slave = False
-        mock_pywiim_player.client.get_slaves_info = AsyncMock(side_effect=WiiMError("boom"))
-        mock_provider.native_groups.set_self_role.return_value = True  # self-role changed
-        player = _make_player(mock_provider, mock_pywiim_player, mock_upnp_device)
-
-        await player._feed_native_topology()
-
-        # the self-role is recorded before the fallible read, and the change is
-        # reconciled even though the slave-list read failed
-        mock_provider.native_groups.set_self_role.assert_called_once_with(EDIFIER_PLAYER_ID, False)
-        mock_provider.native_groups.reconcile.assert_awaited_once()
-
-    async def test_unchanged_list_skips_reconcile(
-        self, mock_provider: MagicMock, mock_pywiim_player: MagicMock, mock_upnp_device: MagicMock
-    ) -> None:
-        """When the raw list is unchanged, no reconcile is scheduled."""
-        mock_pywiim_player.is_master = False
-        mock_provider.native_groups.set_leader_slaves.return_value = False
-        leader = _make_player(mock_provider, mock_pywiim_player, mock_upnp_device)
-
-        await leader._feed_native_topology()
-
-        mock_provider.native_groups.reconcile.assert_not_awaited()
-
-    async def test_read_failure_keeps_last_known(
-        self, mock_provider: MagicMock, mock_pywiim_player: MagicMock, mock_upnp_device: MagicMock
-    ) -> None:
-        """A failed slave read leaves the cached list untouched (no clear)."""
-        mock_pywiim_player.is_master = True
-        mock_pywiim_player.client.get_slaves_info = AsyncMock(side_effect=WiiMError("offline"))
-        leader = _make_player(mock_provider, mock_pywiim_player, mock_upnp_device)
-
-        await leader._feed_native_topology()
-
-        mock_provider.native_groups.set_leader_slaves.assert_not_called()
 
 
 class TestEventing:

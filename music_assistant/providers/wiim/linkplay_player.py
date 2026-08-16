@@ -390,35 +390,10 @@ class LinkPlayPlayer(Player):
                 await self._dmr_device.async_update()
             except UpnpError as err:
                 self.logger.debug("UPnP poll failed for %s: %r", self.name, err)
-        await self._feed_native_topology()
+        # topology (self-role + members) goes through the coordinator's serialized,
+        # TTL-gated live read so a poll can never overwrite a newer forced refresh.
+        await self._native_groups.refresh_leader(self)
         self._push_state()
-
-    async def _feed_native_topology(self) -> None:
-        """Push this device's own role and slave list to the topology coordinator."""
-        # record the device's own follower/leader report FIRST, before any fallible
-        # read, so a failed slave-list read can never leave a stale self-follower flag
-        # set (which would suppress a device that has just become a leader).
-        self_changed = self._native_groups.set_self_role(self.player_id, self._pywiim.is_slave)
-        if self._pywiim.is_master:
-            try:
-                slaves: list[Any] = await self._client.get_slaves_info()
-            except WiiMError as err:
-                # keep the last known list so a transient read error never drops members,
-                # but still reconcile if the self-role changed this poll
-                self.logger.debug("Failed to fetch slave list for %s: %s", self.name, err)
-                if self_changed:
-                    await self._native_groups.reconcile()
-                return
-            raw = [
-                uuid
-                for slave in slaves
-                if isinstance(slave, dict) and isinstance(uuid := slave.get("uuid"), str) and uuid
-            ]
-        else:
-            # followers and solo players never manage members themselves
-            raw = []
-        if self._native_groups.set_leader_slaves(self.player_id, raw) or self_changed:
-            await self._native_groups.reconcile()
 
     def _push_state(self) -> None:
         """Map pywiim's cached state onto MA player attributes and publish it."""
