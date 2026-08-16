@@ -7,11 +7,10 @@ import typing
 from typing import TYPE_CHECKING
 
 from music_assistant_models.enums import IdentifierType, PlaybackState, PlayerFeature, PlayerType
-from music_assistant_models.errors import UnsupportedFeaturedException
 from music_assistant_models.player import DeviceInfo
+from pywiim import WiiMClient
 from wiim import PlayingStatus, WiimDevice
 from wiim.exceptions import WiimException
-from wiim.models import WiimGroupRole
 
 from music_assistant.constants import (
     EXTERNAL_PAUSE_IDLE_TIMEOUT,
@@ -21,15 +20,16 @@ from music_assistant.helpers.upnp import create_didl_metadata
 from music_assistant.models.player import Player, PlayerMedia
 
 from .constants import (
+    BACKEND_OFFICIAL,
     INPUT_MODE_SOURCES,
     PASSIVE_SOURCES,
-    PLAYER_ID_PREFIX,
     SOURCE_AIRPLAY,
     SOURCE_ID_TO_INPUT_MODE,
     SOURCE_NETWORK,
     SOURCE_SPOTIFY,
     SOURCE_UNKNOWN,
 )
+from .grouping import NativeGroupRole
 
 if TYPE_CHECKING:
     from async_upnp_client.client import UpnpService, UpnpStateVariable
@@ -47,6 +47,8 @@ SDK_TO_MA_STATE: dict[PlayingStatus, PlaybackState] = {
 
 class WiimPlayer(Player):
     """Wiim Player in Music Assistant."""
+
+    native_backend = BACKEND_OFFICIAL
 
     # the device reports a source the app released as plain 'paused', indistinguishable
     # from a real pause, so only the grace period can tell us the session is over.
@@ -77,6 +79,7 @@ class WiimPlayer(Player):
         }
         self.device = device
         self._wiim_controller = provider.wiim_controller
+        self._native_groups = provider.native_groups
 
         self._attr_device_info = DeviceInfo(
             model=device.model_name,
@@ -100,14 +103,32 @@ class WiimPlayer(Player):
 
     @property
     def can_group_with(self) -> set[str]:
-        """Return the ids of the other official WiiM players this player can group with."""
-        return {
-            player.player_id
-            for player in self.provider.players
-            if isinstance(player, WiimPlayer)
-            and player.available
-            and player.player_id != self.player_id
-        }
+        """Return the ids of the players this player can group with (both backends)."""
+        return self._native_groups.can_group_with(self)
+
+    @property
+    def native_ip(self) -> str | None:
+        """Return the device's current IP address, if known."""
+        return self.device.ip_address
+
+    @property
+    def native_device_udn(self) -> str:
+        """Return the device UDN used for official SDK grouping commands."""
+        return self.device.udn
+
+    def make_command_client(self) -> WiiMClient:
+        """
+        Return a command-only LinkPlay client bound to this device's current address.
+
+        The official backend owns playback and eventing through the WiiM SDK; this
+        low-level client is used only for native topology reads and cross-backend
+        grouping commands, borrows the shared session and is never closed.
+        """
+        return WiiMClient(self.device.ip_address, session=self.mass.http_session)
+
+    def on_native_group_update(self) -> None:
+        """Re-publish state after the topology coordinator changed this player's role."""
+        self._update_ma_state_from_sdk_cache()
 
     # --- Lifecycle ---
 
@@ -126,11 +147,15 @@ class WiimPlayer(Player):
         """Poll player for transport state and position updates."""
         await self._sync_position()
         await self._refresh_device_status()
+        # slow, TTL-gated re-read of the native slave list (no busy polling loop)
+        await self._native_groups.refresh_leader(self)
         self._attr_poll_interval = 5 if self._attr_playback_state == PlaybackState.PLAYING else 30
 
     async def on_unload(self) -> None:
         """Handle logic when the player is unloaded from the Player controller."""
         await super().on_unload()
+        self._native_groups.unregister(self.player_id)
+        self._native_groups.schedule_reconcile()
         self.device.general_event_callback = None
         self.device.av_transport_event_callback = None
         self.device.rendering_control_event_callback = None
@@ -297,21 +322,7 @@ class WiimPlayer(Player):
             self.device.playing_status,
         )
         try:
-            if player_ids_to_add:
-                follower_udns = [
-                    member.device.udn
-                    for member_id in player_ids_to_add
-                    if (member := self._resolve_wiim_member(member_id)) is not None
-                ]
-                if follower_udns:
-                    await self._wiim_controller.async_join_group(self.device.udn, follower_udns)
-
-            if player_ids_to_remove:
-                for member_id in player_ids_to_remove:
-                    if (member := self._resolve_wiim_member(member_id)) is not None:
-                        await self._wiim_controller.async_ungroup_device(member.device.udn)
-        except WiimException as err:
-            self._handle_command_error("set_members", err)
+            await self._native_groups.set_members(self, player_ids_to_add, player_ids_to_remove)
         finally:
             exit_sdk_uri = self.device.current_media.uri if self.device.current_media else None
             self.logger.debug(
@@ -363,7 +374,8 @@ class WiimPlayer(Player):
         self._update_ma_state_from_sdk_cache()
         for sv in state_variables:
             if sv.name == "LastChange" and sv.value and "Slave" in str(sv.value):
-                self.mass.create_task(self._refresh_multiroom())
+                # a slave was added/removed: force the coordinator to re-read topology
+                self.mass.create_task(self._native_groups.refresh_leader(self, force=True))
                 break
 
     def _handle_sdk_play_queue_event(
@@ -389,9 +401,13 @@ class WiimPlayer(Player):
         self._attr_volume_level = self.device.volume
         self._attr_volume_muted = self.device.is_muted
 
-        # Followers have their state derived by MA from the leader.
-        snapshot = self._wiim_controller.get_group_snapshot(self.device.udn)
-        if snapshot.role == WiimGroupRole.FOLLOWER:
+        # The coordinator is the single native topology authority across both backends.
+        if self._native_groups.role_of(self.player_id) == NativeGroupRole.FOLLOWER:
+            # Following a leader (possibly a generic one): MA derives playback from the
+            # leader, so this player publishes only its own volume/mute here.
+            self._attr_active_source = None
+            self._attr_current_media = None
+            self._attr_group_members = []
             self.update_state()
             return
 
@@ -403,17 +419,23 @@ class WiimPlayer(Player):
         if (new_state := self._resolve_playback_state(device_uri, play_mode)) is not None:
             self._attr_playback_state = new_state
 
-        # Group members
-        managed_member_ids = [
-            f"{PLAYER_ID_PREFIX}{member_udn}"
-            for member_udn in snapshot.member_udns
-            if member_udn != self.device.udn
-            and self.mass.players.get_player(f"{PLAYER_ID_PREFIX}{member_udn}")
-        ]
-        self._attr_group_members = (
-            [self.player_id, *managed_member_ids] if managed_member_ids else []
-        )
+        self._attr_group_members = self._native_groups.members_of(self.player_id)
 
+        self._apply_active_source_and_media(media, device_uri, play_mode)
+
+        self._log_sdk_state_change()
+        self.update_state()
+
+    def _apply_active_source_and_media(
+        self, media: typing.Any, device_uri: str, play_mode: str | None
+    ) -> None:
+        """
+        Derive the active source and current media for a leading/solo player.
+
+        :param media: The SDK's current media object, or None.
+        :param device_uri: The media URI currently loaded on the device ("" if none).
+        :param play_mode: The device's current play mode (input source).
+        """
         if play_mode and play_mode != SOURCE_NETWORK and play_mode in INPUT_MODE_SOURCES:
             self._attr_active_source = INPUT_MODE_SOURCES[play_mode].id
         elif play_mode == SOURCE_NETWORK:
@@ -454,9 +476,6 @@ class WiimPlayer(Player):
                 duration=media.duration if media else None,
                 source_id=self._attr_active_source,
             )
-
-        self._log_sdk_state_change()
-        self.update_state()
 
     def _resolve_playback_state(
         self, device_uri: str, play_mode: str | None
@@ -547,36 +566,7 @@ class WiimPlayer(Player):
             self._attr_elapsed_time_last_updated = time.time()
         self._update_ma_state_from_sdk_cache()
 
-    async def _refresh_multiroom(self) -> None:
-        """Refresh multiroom status from devices, then update all WiiM players."""
-        try:
-            await self._wiim_controller.async_update_all_multiroom_status()
-        except WiimException as err:
-            self.logger.debug("Failed to refresh multiroom status: %s", err)
-        for player in self.provider.players:
-            if isinstance(player, WiimPlayer):
-                player._update_ma_state_from_sdk_cache()
-
     def _handle_command_error(self, action: str, err: WiimException) -> None:
         """Handle a command error by logging and refreshing state."""
         self.logger.warning("Command '%s' failed on %s: %s", action, self._attr_name, err)
         self._update_ma_state_from_sdk_cache()
-
-    def _resolve_wiim_member(self, player_id: str) -> WiimPlayer | None:
-        """
-        Return a same-backend member for a grouping command.
-
-        Unknown members are ignored, but a member that belongs to another backend
-        (e.g. a generic LinkPlay player surfaced by an external mixed group) is
-        rejected as unsupported rather than cast, since MA-created grouping stays
-        within the official backend.
-        """
-        member = self.mass.players.get_player(player_id)
-        if member is None:
-            return None
-        if not isinstance(member, WiimPlayer):
-            raise UnsupportedFeaturedException(
-                f"Cannot group {player_id} with {self.display_name}: "
-                "cross-backend grouping is unsupported"
-            )
-        return member

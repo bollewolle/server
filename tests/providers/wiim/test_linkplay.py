@@ -9,10 +9,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from async_upnp_client.exceptions import UpnpConnectionError
 from music_assistant_models.enums import PlaybackState, PlayerFeature
-from music_assistant_models.errors import PlayerCommandFailed, UnsupportedFeaturedException
-from pywiim import WiiMError, WiiMGroupCompatibilityError
+from music_assistant_models.errors import PlayerCommandFailed
+from pywiim import WiiMError
 
 from music_assistant.providers.wiim.constants import PLAYER_ID_PREFIX
+from music_assistant.providers.wiim.grouping import NativeGroupRole
 from music_assistant.providers.wiim.helpers import (
     is_official_manufacturer,
     linkplay_slave_uuid_to_player_id,
@@ -94,6 +95,7 @@ def mock_provider() -> MagicMock:
     provider.mass = MagicMock()
     provider.mass.players = MagicMock()
     provider.notify_server = MagicMock()
+    provider.native_groups = _mock_native_groups()
     config = MagicMock()
     config.name = None
     config.default_name = "Edifier MS50A"
@@ -102,6 +104,21 @@ def mock_provider() -> MagicMock:
     config.get_value = MagicMock(return_value=None)
     provider.mass.config.get_base_player_config.return_value = config
     return provider
+
+
+def _mock_native_groups() -> MagicMock:
+    """Create a coordinator mock that reports a standalone topology by default."""
+    groups = MagicMock()
+    groups.role_of.return_value = NativeGroupRole.STANDALONE
+    groups.members_of.return_value = []
+    groups.can_group_with.return_value = set()
+    groups.set_leader_slaves.return_value = False
+    groups.refresh_leader = AsyncMock()
+    groups.reconcile = AsyncMock()
+    groups.set_members = AsyncMock()
+    groups.schedule_reconcile = MagicMock()
+    groups.unregister = MagicMock()
+    return groups
 
 
 @pytest.fixture
@@ -262,16 +279,20 @@ class TestStateMapping:
     def test_follower_state_is_derived_from_leader(
         self, mock_provider: MagicMock, mock_pywiim_player: MagicMock, mock_upnp_device: MagicMock
     ) -> None:
-        """A follower only reports its own volume and manages no members."""
-        mock_pywiim_player.is_slave = True
+        """A follower reports only its own volume and clears its media/source/members."""
+        mock_provider.native_groups.role_of.return_value = NativeGroupRole.FOLLOWER
         mock_pywiim_player.volume_level = 0.3
         player = _make_player(mock_provider, mock_pywiim_player, mock_upnp_device)
         player._attr_group_members = [EDIFIER_PLAYER_ID, "wiim_uuid:other"]
+        player._attr_active_source = _MA_STREAM_URI  # a stale, previously-set source
+        player.set_current_media(uri="http://old/stream", title="Stale", clear_all=True)
 
         player._push_state()
 
         assert player._attr_volume_level == 30
         assert player._attr_group_members == []
+        assert player._attr_active_source is None
+        assert player._attr_current_media is None
 
 
 class TestSourceTakeover:
@@ -587,159 +608,118 @@ class TestCommandErrors:
 
 
 class TestGrouping:
-    """Native grouping stays within the generic LinkPlay backend."""
+    """Grouping is delegated to the shared topology coordinator."""
 
-    async def test_set_members_add_joins_same_backend(
+    async def test_set_members_delegates_to_coordinator(
         self, mock_provider: MagicMock, mock_pywiim_player: MagicMock, mock_upnp_device: MagicMock
     ) -> None:
-        """Adding a generic member joins it to this leader's group."""
+        """set_members hands the request to the coordinator, which owns the routing."""
         leader = _make_player(mock_provider, mock_pywiim_player, mock_upnp_device)
-        leader._refresh_state = AsyncMock()  # type: ignore[method-assign]
 
-        member_pywiim = MagicMock()
-        member_pywiim.join_group = AsyncMock()
-        member_pywiim.refresh = AsyncMock()
-        member_pywiim.is_slave = True  # device confirms the join
-        member = MagicMock(spec=LinkPlayPlayer)
-        member._pywiim = member_pywiim
-        mock_provider.mass.players.get_player.return_value = member
+        await leader.set_members(
+            player_ids_to_add=["wiim_uuid:a"], player_ids_to_remove=["wiim_uuid:b"]
+        )
 
-        await leader.set_members(player_ids_to_add=["wiim_uuid:member"])
+        mock_provider.native_groups.set_members.assert_awaited_once_with(
+            leader, ["wiim_uuid:a"], ["wiim_uuid:b"]
+        )
 
-        member_pywiim.join_group.assert_awaited_once_with(mock_pywiim_player)
-
-    async def test_set_members_join_that_does_not_take_effect_fails(
+    async def test_set_members_schedules_refresh_even_on_failure(
         self, mock_provider: MagicMock, mock_pywiim_player: MagicMock, mock_upnp_device: MagicMock
     ) -> None:
-        """A join that pywiim reports OK but the device ignores must raise."""
+        """A failed grouping command still schedules a state refresh and propagates."""
         leader = _make_player(mock_provider, mock_pywiim_player, mock_upnp_device)
-        leader._refresh_state = AsyncMock()  # type: ignore[method-assign]
-        member_pywiim = MagicMock()
-        member_pywiim.join_group = AsyncMock()
-        member_pywiim.refresh = AsyncMock()
-        member_pywiim.is_slave = False  # device did NOT actually join
-        member = MagicMock(spec=LinkPlayPlayer)
-        member._pywiim = member_pywiim
-        mock_provider.mass.players.get_player.return_value = member
+        leader._schedule_refresh = MagicMock()  # type: ignore[method-assign]
+        mock_provider.native_groups.set_members = AsyncMock(side_effect=PlayerCommandFailed("nope"))
 
         with pytest.raises(PlayerCommandFailed):
-            await leader.set_members(player_ids_to_add=["wiim_uuid:member"])
+            await leader.set_members(player_ids_to_add=["wiim_uuid:a"])
 
-    async def test_set_members_remove_that_no_ops_fails(
+        leader._schedule_refresh.assert_called_once()
+
+    def test_can_group_with_delegates_to_coordinator(
         self, mock_provider: MagicMock, mock_pywiim_player: MagicMock, mock_upnp_device: MagicMock
     ) -> None:
-        """Removing a member from an externally-formed group that no-ops must raise."""
+        """can_group_with returns whatever the coordinator resolved (both backends)."""
         leader = _make_player(mock_provider, mock_pywiim_player, mock_upnp_device)
-        leader._refresh_state = AsyncMock()  # type: ignore[method-assign]
-        member_pywiim = MagicMock()
-        member_pywiim.leave_group = AsyncMock()
-        member_pywiim.refresh = AsyncMock()
-        member_pywiim.is_slave = True  # still a slave -> leave silently did nothing
-        member = MagicMock(spec=LinkPlayPlayer)
-        member._pywiim = member_pywiim
-        mock_provider.mass.players.get_player.return_value = member
-
-        with pytest.raises(PlayerCommandFailed):
-            await leader.set_members(player_ids_to_remove=["wiim_uuid:member"])
-
-    async def test_set_members_rejects_cross_backend(
-        self, mock_provider: MagicMock, mock_pywiim_player: MagicMock, mock_upnp_device: MagicMock
-    ) -> None:
-        """A non-LinkPlay member raises UnsupportedFeaturedException instead of casting."""
-        leader = _make_player(mock_provider, mock_pywiim_player, mock_upnp_device)
-        leader._refresh_state = AsyncMock()  # type: ignore[method-assign]
-        mock_provider.mass.players.get_player.return_value = MagicMock()  # not a LinkPlayPlayer
-
-        with pytest.raises(UnsupportedFeaturedException):
-            await leader.set_members(player_ids_to_add=["wiim_uuid:official"])
-
-    async def test_set_members_incompatible_group_fails(
-        self, mock_provider: MagicMock, mock_pywiim_player: MagicMock, mock_upnp_device: MagicMock
-    ) -> None:
-        """An incompatible same-backend group must raise, not silently return."""
-        leader = _make_player(mock_provider, mock_pywiim_player, mock_upnp_device)
-        leader._refresh_state = AsyncMock()  # type: ignore[method-assign]
-        member_pywiim = MagicMock()
-        member_pywiim.join_group = AsyncMock(side_effect=WiiMGroupCompatibilityError("2.0", "4.2"))
-        member = MagicMock(spec=LinkPlayPlayer)
-        member._pywiim = member_pywiim
-        mock_provider.mass.players.get_player.return_value = member
-
-        with pytest.raises(PlayerCommandFailed):
-            await leader.set_members(player_ids_to_add=["wiim_uuid:member"])
-
-    def test_can_group_with_same_backend_only(
-        self, mock_provider: MagicMock, mock_pywiim_player: MagicMock, mock_upnp_device: MagicMock
-    ) -> None:
-        """can_group_with lists only other available generic LinkPlay players."""
-        leader = _make_player(mock_provider, mock_pywiim_player, mock_upnp_device)
-
-        peer = MagicMock(spec=LinkPlayPlayer)
-        peer.player_id = "wiim_uuid:peer"
-        peer.available = True
-        official = MagicMock()  # not a LinkPlayPlayer
-        official.player_id = "wiim_uuid:official"
-        official.available = True
-        mock_provider.players = [leader, peer, official]
+        mock_provider.native_groups.can_group_with.return_value = {"wiim_uuid:peer"}
 
         assert leader.can_group_with == {"wiim_uuid:peer"}
+        mock_provider.native_groups.can_group_with.assert_called_once_with(leader)
 
-
-class TestExternalTopology:
-    """Externally-created groups are represented read-only, leader first."""
-
-    async def test_master_lists_resolved_members_leader_first(
+    def test_generic_grouping_accessors(
         self, mock_provider: MagicMock, mock_pywiim_player: MagicMock, mock_upnp_device: MagicMock
     ) -> None:
-        """A master's group_members starts with the leader and skips unknown members."""
+        """The player exposes the backend marker and command client the coordinator needs."""
+        player = _make_player(mock_provider, mock_pywiim_player, mock_upnp_device)
+
+        assert player.native_backend == "generic"
+        assert player.native_ip == mock_pywiim_player.host
+        assert player.native_pywiim is mock_pywiim_player
+        # the low-level command client is reused, never recreated
+        assert player.make_command_client() is mock_pywiim_player.client
+
+
+class TestTopologyFeeder:
+    """The generic leader feeds its raw slave list to the coordinator, not resolve it."""
+
+    async def test_master_feeds_raw_slave_uuids(
+        self, mock_provider: MagicMock, mock_pywiim_player: MagicMock, mock_upnp_device: MagicMock
+    ) -> None:
+        """A master pushes the exact slave uuids it read and triggers a reconcile."""
         mock_pywiim_player.is_master = True
-        known_uuid = "A1B2C3D4E5F6A7B8C9D0E1F2"
-        known_player_id = linkplay_slave_uuid_to_player_id(known_uuid)
         mock_pywiim_player.client.get_slaves_info = AsyncMock(
             return_value=[
-                {"uuid": known_uuid, "ip": "192.168.1.51", "name": "Kitchen"},
-                {"uuid": "FFFFFFFFFFFFFFFFFFFFFFFF", "ip": "192.168.1.52", "name": "Unknown"},
+                {"uuid": "A1B2C3D4E5F6A7B8C9D0E1F2", "ip": "192.168.1.51"},
+                {"not_a_dict": True},
+                {"ip": "192.168.1.52"},  # missing uuid, skipped
             ]
         )
+        mock_provider.native_groups.set_leader_slaves.return_value = True
         leader = _make_player(mock_provider, mock_pywiim_player, mock_upnp_device)
 
-        known_member = MagicMock()
-        known_member.player_id = known_player_id
-        mock_provider.players = [leader, known_member]
+        await leader._feed_native_topology()
 
-        await leader._update_group_members()
-
-        assert leader._attr_group_members == [EDIFIER_PLAYER_ID, known_player_id]
-
-    async def test_master_resolves_full_udn_slave(
-        self, mock_provider: MagicMock, mock_pywiim_player: MagicMock, mock_upnp_device: MagicMock
-    ) -> None:
-        """A slave that reports a full 32-hex UDN is resolved to its registered player."""
-        mock_pywiim_player.is_master = True
-        member_udn = "uuid:A1B2C3D4-E5F6-A7B8-C9D0-E1F2A1B2C3D4"
-        member_player_id = f"{PLAYER_ID_PREFIX}{member_udn}"
-        mock_pywiim_player.client.get_slaves_info = AsyncMock(
-            return_value=[{"uuid": member_udn, "ip": "192.168.1.53", "name": "Study"}]
+        mock_provider.native_groups.set_leader_slaves.assert_called_once_with(
+            EDIFIER_PLAYER_ID, ["A1B2C3D4E5F6A7B8C9D0E1F2"]
         )
-        leader = _make_player(mock_provider, mock_pywiim_player, mock_upnp_device)
-        member = MagicMock()
-        member.player_id = member_player_id
-        mock_provider.players = [leader, member]
+        mock_provider.native_groups.reconcile.assert_awaited_once()
 
-        await leader._update_group_members()
-
-        assert leader._attr_group_members == [EDIFIER_PLAYER_ID, member_player_id]
-
-    async def test_solo_has_no_members(
+    async def test_solo_feeds_empty_list(
         self, mock_provider: MagicMock, mock_pywiim_player: MagicMock, mock_upnp_device: MagicMock
     ) -> None:
-        """A solo player manages no members."""
+        """A non-master feeds an empty list without reading a slave list."""
         mock_pywiim_player.is_master = False
         leader = _make_player(mock_provider, mock_pywiim_player, mock_upnp_device)
 
-        await leader._update_group_members()
+        await leader._feed_native_topology()
 
-        assert leader._attr_group_members == []
+        mock_provider.native_groups.set_leader_slaves.assert_called_once_with(EDIFIER_PLAYER_ID, [])
+        mock_pywiim_player.client.get_slaves_info.assert_not_called()
+
+    async def test_unchanged_list_skips_reconcile(
+        self, mock_provider: MagicMock, mock_pywiim_player: MagicMock, mock_upnp_device: MagicMock
+    ) -> None:
+        """When the raw list is unchanged, no reconcile is scheduled."""
+        mock_pywiim_player.is_master = False
+        mock_provider.native_groups.set_leader_slaves.return_value = False
+        leader = _make_player(mock_provider, mock_pywiim_player, mock_upnp_device)
+
+        await leader._feed_native_topology()
+
+        mock_provider.native_groups.reconcile.assert_not_awaited()
+
+    async def test_read_failure_keeps_last_known(
+        self, mock_provider: MagicMock, mock_pywiim_player: MagicMock, mock_upnp_device: MagicMock
+    ) -> None:
+        """A failed slave read leaves the cached list untouched (no clear)."""
+        mock_pywiim_player.is_master = True
+        mock_pywiim_player.client.get_slaves_info = AsyncMock(side_effect=WiiMError("offline"))
+        leader = _make_player(mock_provider, mock_pywiim_player, mock_upnp_device)
+
+        await leader._feed_native_topology()
+
+        mock_provider.native_groups.set_leader_slaves.assert_not_called()
 
 
 class TestEventing:
@@ -859,6 +839,7 @@ class TestProviderRouting:
         provider.mass = MagicMock()
         provider.mass.players.get_player.return_value = None
         provider.logger = MagicMock()
+        provider.native_groups = MagicMock()
         provider.try_add_player = AsyncMock()
         provider.try_add_linkplay_player = AsyncMock()
         return provider
@@ -959,6 +940,7 @@ class TestGenericPlayerConstruction:
         provider.mass = MagicMock()
         provider.mass.http_session = MagicMock()
         provider.logger = MagicMock()
+        provider.native_groups = MagicMock()
         return provider
 
     async def test_client_uses_shared_session_and_injects_upnp(self) -> None:

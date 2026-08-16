@@ -1,0 +1,504 @@
+"""Tests for the native multiroom topology coordinator shared by both backends."""
+
+from __future__ import annotations
+
+import asyncio
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from music_assistant_models.errors import PlayerCommandFailed
+from pywiim import WiiMError, WiiMGroupCompatibilityError
+from wiim.exceptions import WiimException
+
+from music_assistant.providers.wiim.constants import BACKEND_GENERIC, BACKEND_OFFICIAL
+from music_assistant.providers.wiim.grouping import NativeGroupCoordinator, NativeGroupRole
+
+# Two verified LinkPlay identities: the leader and a follower whose 24-char HTTP
+# slave uuid maps to the follower's UDN-derived player id.
+LEADER_ID = "wiim_uuid:11111111-2222-3333-4444-555555555555"
+FOLLOWER_HTTP_UUID = "A1B2C3D4E5F6A7B8C9D0E1F2"
+FOLLOWER_ID = "wiim_uuid:A1B2C3D4-E5F6-A7B8-C9D0-E1F2A1B2C3D4"
+
+
+def _make_player(
+    player_id: str,
+    backend: str,
+    *,
+    available: bool = True,
+    ip: str | None = "192.168.1.10",
+    command_client: MagicMock | None = None,
+    pywiim: MagicMock | None = None,
+) -> MagicMock:
+    """Build a fake native player exposing exactly the coordinator's needed surface."""
+    player = MagicMock()
+    player.player_id = player_id
+    player.native_backend = backend
+    player.available = available
+    player.native_ip = ip
+    player.native_device_udn = player_id.removeprefix("wiim_")
+    player.native_pywiim = pywiim or MagicMock()
+    if command_client is None:
+        command_client = MagicMock()
+        command_client.get_slaves_info = AsyncMock(return_value=[])
+    player.make_command_client = MagicMock(return_value=command_client)
+    player.on_native_group_update = MagicMock()
+    return player
+
+
+def _make_coordinator(*players: MagicMock) -> tuple[NativeGroupCoordinator, MagicMock]:
+    """Create a coordinator over a provider whose player list is the given players."""
+    provider = MagicMock()
+    provider.players = list(players)
+    provider.mass = MagicMock()
+    provider.logger = MagicMock()
+    provider.wiim_controller = MagicMock(
+        async_join_group=AsyncMock(), async_ungroup_device=AsyncMock()
+    )
+    by_id = {player.player_id: player for player in players}
+    provider.mass.players.get_player.side_effect = by_id.get
+    return NativeGroupCoordinator(provider), provider
+
+
+class TestTopologyResolution:
+    """Reconcile resolves raw slave uuids against registered players, both directions."""
+
+    async def test_generic_leader_resolves_generic_follower(self) -> None:
+        """A generic leader's slave uuid resolves to its registered generic follower."""
+        leader = _make_player(LEADER_ID, BACKEND_GENERIC)
+        follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC)
+        coordinator, _ = _make_coordinator(leader, follower)
+
+        coordinator.set_leader_slaves(LEADER_ID, [FOLLOWER_HTTP_UUID])
+        await coordinator.reconcile()
+
+        assert coordinator.role_of(LEADER_ID) == NativeGroupRole.LEADER
+        assert coordinator.role_of(FOLLOWER_ID) == NativeGroupRole.FOLLOWER
+        assert coordinator.members_of(LEADER_ID) == [LEADER_ID, FOLLOWER_ID]
+        assert coordinator.leader_of(FOLLOWER_ID) == LEADER_ID
+
+    async def test_official_leader_resolves_generic_follower(self) -> None:
+        """An official leader lists a generic follower (mixed group), leader first."""
+        leader = _make_player(LEADER_ID, BACKEND_OFFICIAL)
+        follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC)
+        coordinator, _ = _make_coordinator(leader, follower)
+
+        coordinator.set_leader_slaves(LEADER_ID, [FOLLOWER_HTTP_UUID])
+        await coordinator.reconcile()
+
+        assert coordinator.members_of(LEADER_ID) == [LEADER_ID, FOLLOWER_ID]
+        assert coordinator.role_of(FOLLOWER_ID) == NativeGroupRole.FOLLOWER
+
+    async def test_unknown_slave_is_skipped(self) -> None:
+        """A slave uuid that resolves to no registered player is ignored."""
+        leader = _make_player(LEADER_ID, BACKEND_GENERIC)
+        coordinator, _ = _make_coordinator(leader)
+
+        coordinator.set_leader_slaves(LEADER_ID, ["FFFFFFFFFFFFFFFFFFFFFFFF"])
+        await coordinator.reconcile()
+
+        assert coordinator.role_of(LEADER_ID) == NativeGroupRole.STANDALONE
+        assert coordinator.members_of(LEADER_ID) == []
+
+    async def test_follower_leadership_is_ignored(self) -> None:
+        """A device that is another leader's follower cannot also be a leader."""
+        leader = _make_player(LEADER_ID, BACKEND_GENERIC)
+        follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC)
+        coordinator, _ = _make_coordinator(leader, follower)
+
+        # follower still has a stale self-leadership entry while also being a slave
+        coordinator.set_leader_slaves(LEADER_ID, [FOLLOWER_HTTP_UUID])
+        coordinator.set_leader_slaves(FOLLOWER_ID, ["FFFFFFFFFFFFFFFFFFFFFFFF"])
+        await coordinator.reconcile()
+
+        assert coordinator.role_of(FOLLOWER_ID) == NativeGroupRole.FOLLOWER
+        assert coordinator.members_of(FOLLOWER_ID) == []
+
+
+class TestReconcileNotifications:
+    """Reconcile pushes state only to players whose role or membership changed."""
+
+    async def test_only_changed_players_notified(self) -> None:
+        """A newly formed group notifies the leader and follower exactly once."""
+        leader = _make_player(LEADER_ID, BACKEND_GENERIC)
+        follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC)
+        coordinator, _ = _make_coordinator(leader, follower)
+
+        coordinator.set_leader_slaves(LEADER_ID, [FOLLOWER_HTTP_UUID])
+        await coordinator.reconcile()
+
+        leader.on_native_group_update.assert_called_once()
+        follower.on_native_group_update.assert_called_once()
+
+    async def test_stale_reverse_mapping_removed_atomically(self) -> None:
+        """When a leader drops a follower, that follower's reverse mapping is cleared."""
+        leader = _make_player(LEADER_ID, BACKEND_GENERIC)
+        follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC)
+        coordinator, _ = _make_coordinator(leader, follower)
+        coordinator.set_leader_slaves(LEADER_ID, [FOLLOWER_HTTP_UUID])
+        await coordinator.reconcile()
+
+        # the leader is now alone again
+        coordinator.set_leader_slaves(LEADER_ID, [])
+        await coordinator.reconcile()
+
+        assert coordinator.leader_of(FOLLOWER_ID) is None
+        assert coordinator.role_of(FOLLOWER_ID) == NativeGroupRole.STANDALONE
+        assert coordinator.role_of(LEADER_ID) == NativeGroupRole.STANDALONE
+
+
+class TestSelfHealing:
+    """Topology heals as players register and as the slow TTL elapses."""
+
+    async def test_discovery_order_miss_heals_on_registration(self) -> None:
+        """A follower discovered after its leader is placed on the next reconcile."""
+        leader = _make_player(LEADER_ID, BACKEND_GENERIC)
+        coordinator, provider = _make_coordinator(leader)
+        coordinator.set_leader_slaves(LEADER_ID, [FOLLOWER_HTTP_UUID])
+        await coordinator.reconcile()
+        assert coordinator.members_of(LEADER_ID) == []  # follower not registered yet
+
+        follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC)
+        provider.players.append(follower)
+        await coordinator.reconcile()
+
+        assert coordinator.members_of(LEADER_ID) == [LEADER_ID, FOLLOWER_ID]
+
+    async def test_ttl_gates_official_refresh(self) -> None:
+        """An official leader re-reads its slave list only once per TTL unless forced."""
+        client = MagicMock()
+        client.get_slaves_info = AsyncMock(return_value=[])
+        leader = _make_player(LEADER_ID, BACKEND_OFFICIAL, command_client=client)
+        coordinator, _ = _make_coordinator(leader)
+
+        await coordinator.refresh_leader(leader, force=True)
+        await coordinator.refresh_leader(leader)  # within TTL -> skipped
+        assert client.get_slaves_info.await_count == 1
+
+        await coordinator.refresh_leader(leader, force=True)  # forced -> reads again
+        assert client.get_slaves_info.await_count == 2
+
+    async def test_failed_refresh_keeps_previous_members(self) -> None:
+        """A temporarily unreachable leader keeps the members it last resolved."""
+        follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC)
+        client = MagicMock()
+        client.get_slaves_info = AsyncMock(
+            side_effect=[[{"uuid": FOLLOWER_HTTP_UUID}], WiiMError("offline")]
+        )
+        leader = _make_player(LEADER_ID, BACKEND_OFFICIAL, command_client=client)
+        coordinator, _ = _make_coordinator(leader, follower)
+
+        await coordinator.refresh_leader(leader, force=True)
+        assert coordinator.members_of(LEADER_ID) == [LEADER_ID, FOLLOWER_ID]
+
+        await coordinator.refresh_leader(leader, force=True)  # read fails
+        assert coordinator.members_of(LEADER_ID) == [LEADER_ID, FOLLOWER_ID]
+
+    async def test_concurrent_reconcile_is_serialized(self) -> None:
+        """Concurrent reconciles are serialized and leave a consistent snapshot."""
+        leader = _make_player(LEADER_ID, BACKEND_GENERIC)
+        follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC)
+        coordinator, _ = _make_coordinator(leader, follower)
+        coordinator.set_leader_slaves(LEADER_ID, [FOLLOWER_HTTP_UUID])
+
+        await asyncio.gather(coordinator.reconcile(), coordinator.reconcile())
+
+        assert coordinator.members_of(LEADER_ID) == [LEADER_ID, FOLLOWER_ID]
+        assert coordinator.leader_of(FOLLOWER_ID) == LEADER_ID
+
+
+class TestCanGroupWith:
+    """can_group_with widens to available peers of either backend, minus self."""
+
+    def test_lists_available_peers_of_both_backends(self) -> None:
+        """An official player can group with available official and generic peers."""
+        me = _make_player(LEADER_ID, BACKEND_OFFICIAL)
+        generic_peer = _make_player(FOLLOWER_ID, BACKEND_GENERIC)
+        official_peer = _make_player("wiim_uuid:official-peer", BACKEND_OFFICIAL)
+        coordinator, _ = _make_coordinator(me, generic_peer, official_peer)
+
+        assert coordinator.can_group_with(me) == {FOLLOWER_ID, "wiim_uuid:official-peer"}
+
+    def test_excludes_unavailable_and_self(self) -> None:
+        """Unavailable peers and the player itself are excluded from the candidates."""
+        me = _make_player(LEADER_ID, BACKEND_OFFICIAL)
+        offline_peer = _make_player(FOLLOWER_ID, BACKEND_GENERIC, available=False)
+        coordinator, _ = _make_coordinator(me, offline_peer)
+
+        assert coordinator.can_group_with(me) == set()
+
+    async def test_unavailable_member_retained_in_topology(self) -> None:
+        """A registered but unavailable follower stays a member yet is not groupable."""
+        leader = _make_player(LEADER_ID, BACKEND_GENERIC)
+        follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC, available=False)
+        coordinator, _ = _make_coordinator(leader, follower)
+
+        coordinator.set_leader_slaves(LEADER_ID, [FOLLOWER_HTTP_UUID])
+        await coordinator.reconcile()
+
+        assert coordinator.members_of(LEADER_ID) == [LEADER_ID, FOLLOWER_ID]
+        assert FOLLOWER_ID not in coordinator.can_group_with(leader)
+
+
+class TestSameBackendGrouping:
+    """Same-backend grouping keeps each backend's native path."""
+
+    async def test_official_add_uses_sdk_controller(self) -> None:
+        """Two official players are joined via the WiiM SDK controller."""
+        leader = _make_player(LEADER_ID, BACKEND_OFFICIAL)
+        follower = _make_player(FOLLOWER_ID, BACKEND_OFFICIAL)
+        coordinator, provider = _make_coordinator(leader, follower)
+
+        await coordinator.set_members(leader, [FOLLOWER_ID], None)
+
+        provider.wiim_controller.async_join_group.assert_awaited_once_with(
+            leader.native_device_udn, [follower.native_device_udn]
+        )
+
+    async def test_official_remove_uses_sdk_controller(self) -> None:
+        """An official member is ungrouped via the WiiM SDK controller."""
+        leader = _make_player(LEADER_ID, BACKEND_OFFICIAL)
+        follower = _make_player(FOLLOWER_ID, BACKEND_OFFICIAL)
+        coordinator, provider = _make_coordinator(leader, follower)
+
+        await coordinator.set_members(leader, None, [FOLLOWER_ID])
+
+        provider.wiim_controller.async_ungroup_device.assert_awaited_once_with(
+            follower.native_device_udn
+        )
+
+    async def test_official_join_failure_raises_typed(self) -> None:
+        """An SDK error (WiimException, not pywiim's) is mapped to PlayerCommandFailed."""
+        leader = _make_player(LEADER_ID, BACKEND_OFFICIAL)
+        follower = _make_player(FOLLOWER_ID, BACKEND_OFFICIAL)
+        coordinator, provider = _make_coordinator(leader, follower)
+        provider.wiim_controller.async_join_group = AsyncMock(
+            side_effect=WiimException("HTTP API not available")
+        )
+
+        with pytest.raises(PlayerCommandFailed) as exc_info:
+            await coordinator.set_members(leader, [FOLLOWER_ID], None)
+        assert isinstance(exc_info.value.__cause__, WiimException)
+
+    async def test_official_remove_failure_raises_typed(self) -> None:
+        """An SDK ungroup error is mapped to PlayerCommandFailed with chaining."""
+        leader = _make_player(LEADER_ID, BACKEND_OFFICIAL)
+        follower = _make_player(FOLLOWER_ID, BACKEND_OFFICIAL)
+        coordinator, provider = _make_coordinator(leader, follower)
+        provider.wiim_controller.async_ungroup_device = AsyncMock(
+            side_effect=WiimException("device gone")
+        )
+
+        with pytest.raises(PlayerCommandFailed) as exc_info:
+            await coordinator.set_members(leader, None, [FOLLOWER_ID])
+        assert isinstance(exc_info.value.__cause__, WiimException)
+
+    async def test_generic_add_uses_high_level_join_and_verifies(self) -> None:
+        """Two generic players use the pywiim high-level join and confirm the role."""
+        leader_pywiim = MagicMock()
+        member_pywiim = MagicMock()
+        member_pywiim.join_group = AsyncMock()
+        member_pywiim.refresh = AsyncMock()
+        member_pywiim.is_slave = True  # device confirms the join
+        leader = _make_player(LEADER_ID, BACKEND_GENERIC, pywiim=leader_pywiim)
+        follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC, pywiim=member_pywiim)
+        coordinator, _ = _make_coordinator(leader, follower)
+
+        await coordinator.set_members(leader, [FOLLOWER_ID], None)
+
+        member_pywiim.join_group.assert_awaited_once_with(leader_pywiim)
+
+    async def test_generic_join_no_op_raises(self) -> None:
+        """A high-level join the device ignores raises PlayerCommandFailed."""
+        member_pywiim = MagicMock()
+        member_pywiim.join_group = AsyncMock()
+        member_pywiim.refresh = AsyncMock()
+        member_pywiim.is_slave = False  # device did NOT join
+        leader = _make_player(LEADER_ID, BACKEND_GENERIC)
+        follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC, pywiim=member_pywiim)
+        coordinator, _ = _make_coordinator(leader, follower)
+
+        with pytest.raises(PlayerCommandFailed):
+            await coordinator.set_members(leader, [FOLLOWER_ID], None)
+
+    async def test_generic_remove_uses_high_level_leave(self) -> None:
+        """A generic member leaves via the pywiim high-level API and is verified."""
+        member_pywiim = MagicMock()
+        member_pywiim.leave_group = AsyncMock()
+        member_pywiim.refresh = AsyncMock()
+        member_pywiim.is_slave = False  # device confirms it left
+        leader = _make_player(LEADER_ID, BACKEND_GENERIC)
+        follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC, pywiim=member_pywiim)
+        coordinator, _ = _make_coordinator(leader, follower)
+
+        await coordinator.set_members(leader, None, [FOLLOWER_ID])
+
+        member_pywiim.leave_group.assert_awaited_once()
+
+    async def test_generic_incompatible_group_raises(self) -> None:
+        """An incompatible same-backend group surfaces a typed failure, not a no-op."""
+        member_pywiim = MagicMock()
+        member_pywiim.join_group = AsyncMock(side_effect=WiiMGroupCompatibilityError("2.0", "4.2"))
+        leader = _make_player(LEADER_ID, BACKEND_GENERIC)
+        follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC, pywiim=member_pywiim)
+        coordinator, _ = _make_coordinator(leader, follower)
+
+        with pytest.raises(PlayerCommandFailed):
+            await coordinator.set_members(leader, [FOLLOWER_ID], None)
+
+
+class TestMixedGrouping:
+    """Cross-backend grouping commands the follower over a low-level client."""
+
+    def _mixed(
+        self, *, expect_role: str
+    ) -> tuple[NativeGroupCoordinator, MagicMock, MagicMock, MagicMock]:
+        member_client = MagicMock()
+        member_client.join_slave = AsyncMock()
+        member_client.leave_group = AsyncMock()
+        member_client.get_device_group_info = AsyncMock(return_value=MagicMock(role=expect_role))
+        leader = _make_player(LEADER_ID, BACKEND_OFFICIAL, ip="192.168.1.20")
+        follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC, command_client=member_client)
+        coordinator, _ = _make_coordinator(leader, follower)
+        return coordinator, leader, follower, member_client
+
+    async def test_mixed_add_joins_follower_to_leader_ip(self) -> None:
+        """A cross-backend add sends a low-level join to the follower's leader IP."""
+        coordinator, leader, _, member_client = self._mixed(expect_role="slave")
+
+        await coordinator.set_members(leader, [FOLLOWER_ID], None)
+
+        member_client.join_slave.assert_awaited_once_with(leader.native_ip)
+        member_client.close.assert_not_called()
+
+    async def test_mixed_remove_uses_low_level_leave(self) -> None:
+        """A cross-backend/recovered remove issues a real low-level follower leave."""
+        coordinator, leader, _, member_client = self._mixed(expect_role="solo")
+
+        await coordinator.set_members(leader, None, [FOLLOWER_ID])
+
+        member_client.leave_group.assert_awaited_once()
+        member_client.close.assert_not_called()
+
+    async def test_mixed_add_generic_leader_official_follower(self) -> None:
+        """The follower direction also works: generic leader, official follower."""
+        member_client = MagicMock()
+        member_client.join_slave = AsyncMock()
+        member_client.get_device_group_info = AsyncMock(return_value=MagicMock(role="slave"))
+        leader = _make_player(LEADER_ID, BACKEND_GENERIC, ip="192.168.1.30")
+        follower = _make_player(FOLLOWER_ID, BACKEND_OFFICIAL, command_client=member_client)
+        coordinator, _ = _make_coordinator(leader, follower)
+
+        await coordinator.set_members(leader, [FOLLOWER_ID], None)
+
+        member_client.join_slave.assert_awaited_once_with("192.168.1.30")
+        member_client.close.assert_not_called()
+
+    async def test_mixed_join_no_op_raises(self) -> None:
+        """A live role that never became a slave surfaces a typed failure."""
+        coordinator, leader, _, _ = self._mixed(expect_role="solo")  # join did not take
+
+        with pytest.raises(PlayerCommandFailed):
+            await coordinator.set_members(leader, [FOLLOWER_ID], None)
+
+    async def test_mixed_remove_no_op_raises(self) -> None:
+        """A follower still reporting slave after a leave surfaces a typed failure."""
+        coordinator, leader, _, _ = self._mixed(expect_role="slave")  # leave did not take
+
+        with pytest.raises(PlayerCommandFailed):
+            await coordinator.set_members(leader, None, [FOLLOWER_ID])
+
+    async def test_missing_leader_ip_raises(self) -> None:
+        """A mixed add with an unknown leader address fails typed instead of guessing."""
+        member_client = MagicMock()
+        member_client.join_slave = AsyncMock()
+        leader = _make_player(LEADER_ID, BACKEND_OFFICIAL, ip=None)
+        follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC, command_client=member_client)
+        coordinator, _ = _make_coordinator(leader, follower)
+
+        with pytest.raises(PlayerCommandFailed):
+            await coordinator.set_members(leader, [FOLLOWER_ID], None)
+        member_client.join_slave.assert_not_called()
+
+    async def test_api_error_is_chained(self) -> None:
+        """A device API error during a mixed join is chained into the typed failure."""
+        member_client = MagicMock()
+        member_client.join_slave = AsyncMock(side_effect=WiiMError("boom"))
+        leader = _make_player(LEADER_ID, BACKEND_OFFICIAL, ip="192.168.1.20")
+        follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC, command_client=member_client)
+        coordinator, _ = _make_coordinator(leader, follower)
+
+        with pytest.raises(PlayerCommandFailed) as exc_info:
+            await coordinator.set_members(leader, [FOLLOWER_ID], None)
+        assert isinstance(exc_info.value.__cause__, WiiMError)
+
+
+class TestSetMembersLifecycle:
+    """set_members always refreshes the leader's topology, even after a failure."""
+
+    async def test_forces_leader_refresh_on_success(self) -> None:
+        """After a successful command the leader's slave list is re-read and reconciled."""
+        client = MagicMock()
+        client.get_slaves_info = AsyncMock(return_value=[])
+        leader = _make_player(LEADER_ID, BACKEND_OFFICIAL, command_client=client)
+        follower = _make_player(FOLLOWER_ID, BACKEND_OFFICIAL)
+        coordinator, _ = _make_coordinator(leader, follower)
+
+        await coordinator.set_members(leader, [FOLLOWER_ID], None)
+
+        client.get_slaves_info.assert_awaited()
+
+    async def test_forces_leader_refresh_after_failure(self) -> None:
+        """A failed command still refreshes the leader topology before propagating."""
+        client = MagicMock()
+        client.get_slaves_info = AsyncMock(return_value=[])
+        leader = _make_player(LEADER_ID, BACKEND_OFFICIAL, command_client=client)
+        member_client = MagicMock()
+        member_client.join_slave = AsyncMock(side_effect=WiiMError("boom"))
+        follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC, command_client=member_client)
+        coordinator, _ = _make_coordinator(leader, follower)
+
+        with pytest.raises(PlayerCommandFailed):
+            await coordinator.set_members(leader, [FOLLOWER_ID], None)
+        client.get_slaves_info.assert_awaited()
+
+    async def test_unknown_member_raises(self) -> None:
+        """A grouping target that is not a registered native player fails typed."""
+        leader = _make_player(LEADER_ID, BACKEND_OFFICIAL)
+        coordinator, provider = _make_coordinator(leader)
+        provider.mass.players.get_player.side_effect = None
+        provider.mass.players.get_player.return_value = None
+
+        with pytest.raises(PlayerCommandFailed):
+            await coordinator.set_members(leader, ["wiim_uuid:ghost"], None)
+
+
+class TestRegistrationCleanup:
+    """Unregistering a player drops its topology cache entry."""
+
+    async def test_unregister_drops_stale_leadership(self) -> None:
+        """A removed leader's cached members disappear on the next reconcile."""
+        leader = _make_player(LEADER_ID, BACKEND_GENERIC)
+        follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC)
+        coordinator, provider = _make_coordinator(leader, follower)
+        coordinator.set_leader_slaves(LEADER_ID, [FOLLOWER_HTTP_UUID])
+        await coordinator.reconcile()
+
+        provider.players.remove(leader)
+        coordinator.unregister(LEADER_ID)
+        await coordinator.reconcile()
+
+        assert coordinator.role_of(FOLLOWER_ID) == NativeGroupRole.STANDALONE
+
+    async def test_reconcile_drops_cache_for_unregistered_leader(self) -> None:
+        """Cache entries for players no longer registered are pruned during reconcile."""
+        leader = _make_player(LEADER_ID, BACKEND_GENERIC)
+        follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC)
+        coordinator, provider = _make_coordinator(leader, follower)
+        coordinator.set_leader_slaves(LEADER_ID, [FOLLOWER_HTTP_UUID])
+        await coordinator.reconcile()
+
+        provider.players.remove(leader)  # gone, but no explicit unregister
+        await coordinator.reconcile()
+
+        assert LEADER_ID not in coordinator._raw_slaves  # pruned
+        assert coordinator.role_of(FOLLOWER_ID) == NativeGroupRole.STANDALONE

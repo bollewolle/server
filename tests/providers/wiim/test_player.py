@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from music_assistant_models.enums import PlaybackState, PlayerFeature
-from music_assistant_models.errors import UnsupportedFeaturedException
+from pywiim import WiiMClient
 from wiim import PlayingStatus
 from wiim.exceptions import (
     WiimDeviceException,
@@ -14,7 +14,23 @@ from wiim.exceptions import (
 
 from music_assistant.models.player import PlayerMedia
 from music_assistant.providers.wiim.constants import PLAYER_ID_PREFIX, SOURCE_NETWORK
+from music_assistant.providers.wiim.grouping import NativeGroupRole
 from music_assistant.providers.wiim.player import SDK_TO_MA_STATE, WiimPlayer
+
+
+def _mock_native_groups() -> MagicMock:
+    """Create a coordinator mock that reports a standalone topology by default."""
+    groups = MagicMock()
+    groups.role_of.return_value = NativeGroupRole.STANDALONE
+    groups.members_of.return_value = []
+    groups.can_group_with.return_value = set()
+    groups.set_leader_slaves.return_value = False
+    groups.refresh_leader = AsyncMock()
+    groups.reconcile = AsyncMock()
+    groups.set_members = AsyncMock()
+    groups.schedule_reconcile = MagicMock()
+    groups.unregister = MagicMock()
+    return groups
 
 
 @pytest.fixture
@@ -79,6 +95,7 @@ def mock_provider(mock_controller: MagicMock) -> MagicMock:
     provider.manifest.domain = "wiim"
     provider.mass = MagicMock()
     provider.mass.players = MagicMock()
+    provider.native_groups = _mock_native_groups()
 
     config = MagicMock()
     config.name = None
@@ -256,23 +273,15 @@ class TestSupportedFeatures:
 
 
 class TestGroupMembers:
-    """Test group member state handling."""
+    """Group membership is taken from the topology coordinator, not the SDK snapshot."""
 
-    def test_unmanaged_group_members_are_ignored(
+    def test_leader_reports_coordinator_members(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
     ) -> None:
-        """Only group members registered in Music Assistant should be reported."""
-        managed_udn = "uuid:test-wiim-002"
-        unmanaged_udn = "uuid:test-linkplay-001"
+        """A leader publishes exactly the member list the coordinator resolved."""
         leader_player_id = f"{PLAYER_ID_PREFIX}{mock_wiim_device.udn}"
-        managed_player_id = f"{PLAYER_ID_PREFIX}{managed_udn}"
-        snapshot = mock_provider.wiim_controller.get_group_snapshot.return_value
-        snapshot.role = "leader"
-        snapshot.member_udns = (mock_wiim_device.udn, managed_udn, unmanaged_udn)
-        mock_provider.wiim_controller.get_group_members.side_effect = ValueError(
-            f"Device {unmanaged_udn} is not managed by the controller"
-        )
-        mock_provider.mass.players.get_player.side_effect = {managed_player_id: MagicMock()}.get
+        managed_player_id = f"{PLAYER_ID_PREFIX}uuid:test-wiim-002"
+        mock_provider.native_groups.members_of.return_value = [leader_player_id, managed_player_id]
         player = WiimPlayer(
             provider=mock_provider,
             player_id=leader_player_id,
@@ -283,26 +292,26 @@ class TestGroupMembers:
         player._update_ma_state_from_sdk_cache()
 
         assert player._attr_group_members == [leader_player_id, managed_player_id]
-        mock_provider.wiim_controller.get_group_members.assert_not_called()
 
-    def test_only_unmanaged_group_members_reports_no_group(
+    def test_follower_derives_state_from_leader(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
     ) -> None:
-        """A group without any MA-managed followers should not be reported."""
-        snapshot = mock_provider.wiim_controller.get_group_snapshot.return_value
-        snapshot.role = "leader"
-        snapshot.member_udns = (mock_wiim_device.udn, "uuid:test-linkplay-001")
-        mock_provider.mass.players.get_player.return_value = None
+        """A follower (of either backend) reports only its own volume, no media/members."""
+        mock_provider.native_groups.role_of.return_value = NativeGroupRole.FOLLOWER
         player = WiimPlayer(
             provider=mock_provider,
             player_id=f"{PLAYER_ID_PREFIX}{mock_wiim_device.udn}",
             device=mock_wiim_device,
         )
         player.update_state = MagicMock()  # type: ignore[misc,method-assign]
+        player._attr_current_media = PlayerMedia(uri="x", title="stale")
+        player._attr_group_members = ["stale"]
 
         player._update_ma_state_from_sdk_cache()
 
         assert player._attr_group_members == []
+        assert player._attr_active_source is None
+        assert player._attr_current_media is None
 
 
 class TestSourceList:
@@ -681,40 +690,58 @@ class TestPollRefreshesTransportState:
         mock_wiim_device.async_update_http_status.assert_not_awaited()
 
 
-class TestSetMembersTypeSafety:
-    """Official grouping must reject cross-backend members instead of crashing."""
+class TestSetMembers:
+    """Grouping is delegated to the shared topology coordinator."""
 
-    async def test_add_generic_member_raises_unsupported(
+    async def test_set_members_delegates_to_coordinator(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
     ) -> None:
-        """Adding a non-WiimPlayer member raises a typed error rather than AttributeError."""
+        """set_members hands the request to the coordinator, which owns the routing."""
         leader = WiimPlayer(
             provider=mock_provider,
             player_id=f"{PLAYER_ID_PREFIX}{mock_wiim_device.udn}",
             device=mock_wiim_device,
         )
-        # a registered generic LinkPlay player (no .device attribute)
-        mock_provider.mass.players.get_player.return_value = MagicMock(spec=[])
 
-        with pytest.raises(UnsupportedFeaturedException):
-            await leader.set_members(player_ids_to_add=["wiim_uuid:generic"])
+        await leader.set_members(
+            player_ids_to_add=["wiim_uuid:a"], player_ids_to_remove=["wiim_uuid:b"]
+        )
 
-    async def test_add_same_backend_member_joins(
+        mock_provider.native_groups.set_members.assert_awaited_once_with(
+            leader, ["wiim_uuid:a"], ["wiim_uuid:b"]
+        )
+
+    def test_official_grouping_accessors(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
     ) -> None:
-        """Adding another official WiiM player joins it via the controller."""
-        leader = WiimPlayer(
+        """The player exposes the backend marker and identifiers the coordinator needs."""
+        player = WiimPlayer(
             provider=mock_provider,
             player_id=f"{PLAYER_ID_PREFIX}{mock_wiim_device.udn}",
             device=mock_wiim_device,
         )
-        follower = MagicMock(spec=WiimPlayer)
-        follower.device = MagicMock()
-        follower.device.udn = "uuid:follower"
-        mock_provider.mass.players.get_player.return_value = follower
 
-        await leader.set_members(player_ids_to_add=["wiim_uuid:follower"])
+        assert player.native_backend == "official"
+        assert player.native_ip == mock_wiim_device.ip_address
+        assert player.native_device_udn == mock_wiim_device.udn
 
-        mock_provider.wiim_controller.async_join_group.assert_awaited_once_with(
-            mock_wiim_device.udn, ["uuid:follower"]
+    def test_official_command_client_is_low_level_and_fresh(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """
+        The official backend only ever exposes a bare, command-only LinkPlay client.
+
+        It must never own a pywiim Player wrapper, refresh loop or UPnP eventing, and
+        a fresh client (bound to the shared session) is handed out for each command.
+        """
+        player = WiimPlayer(
+            provider=mock_provider,
+            player_id=f"{PLAYER_ID_PREFIX}{mock_wiim_device.udn}",
+            device=mock_wiim_device,
         )
+
+        client = player.make_command_client()
+        assert isinstance(client, WiiMClient)
+        assert client is not player.make_command_client()  # fresh each call, never cached
+        assert not hasattr(player, "_pywiim")
+        assert not hasattr(player, "_dmr_device")

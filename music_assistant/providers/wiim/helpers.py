@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 
 from wiim.consts import MANUFACTURER_AUDIO_PRO, MANUFACTURER_WIIM
 
@@ -63,3 +64,30 @@ def linkplay_slave_uuid_to_player_id(slave_uuid: str) -> str | None:
     if (udn := linkplay_slave_uuid_to_udn(slave_uuid)) is None:
         return None
     return f"{PLAYER_ID_PREFIX}{udn}"
+
+
+def match_slave_uuid_to_player_id(
+    slave_uuid: str | None, candidate_player_ids: Iterable[str]
+) -> str | None:
+    """
+    Resolve a slave-list UUID to one of the given registered player ids.
+
+    Both backends key their players on the UPnP UDN, so a slave reported in
+    either the 24-char HTTP or full 32-hex form is matched against the candidate
+    ids by their normalized hex, spanning the official and generic backends.
+
+    :param slave_uuid: The UUID of a slave device as reported in the slave list.
+    :param candidate_player_ids: The player ids to match the slave against.
+    """
+    if not slave_uuid or (udn := linkplay_slave_uuid_to_udn(slave_uuid)) is None:
+        return None
+    target_hex = udn.removeprefix("uuid:").replace("-", "").upper()
+    for player_id in candidate_player_ids:
+        if not player_id.startswith(PLAYER_ID_PREFIX):
+            continue
+        candidate_hex = (
+            player_id[len(PLAYER_ID_PREFIX) :].removeprefix("uuid:").replace("-", "").upper()
+        )
+        if candidate_hex == target_hex:
+            return player_id
+    return None

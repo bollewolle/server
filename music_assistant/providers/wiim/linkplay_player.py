@@ -15,17 +15,17 @@ from music_assistant_models.enums import (
     PlayerFeature,
     PlayerType,
 )
-from music_assistant_models.errors import PlayerCommandFailed, UnsupportedFeaturedException
+from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.player import DeviceInfo
 from pywiim import Player as PywiimPlayer
-from pywiim import WiiMClient, WiiMError, WiiMGroupCompatibilityError
+from pywiim import WiiMClient, WiiMError
 from pywiim.upnp.client import UpnpClient
 
 from music_assistant.constants import create_sample_rates_config_entry
 from music_assistant.models.player import Player, PlayerMedia
 
-from .constants import PLAYER_ID_PREFIX
-from .helpers import linkplay_slave_uuid_to_udn
+from .constants import BACKEND_GENERIC, PLAYER_ID_PREFIX
+from .grouping import NativeGroupRole
 
 if TYPE_CHECKING:
     from async_upnp_client.client import UpnpDevice, UpnpService, UpnpStateVariable
@@ -65,6 +65,7 @@ class LinkPlayPlayer(Player):
     """
 
     _attr_type = PlayerType.PLAYER
+    native_backend = BACKEND_GENERIC
 
     def __init__(
         self,
@@ -80,6 +81,7 @@ class LinkPlayPlayer(Player):
         super().__init__(provider, player_id)
         self._pywiim = pywiim_player
         self._client = pywiim_player.client
+        self._native_groups = provider.native_groups
         self._pywiim_upnp: UpnpClient | None = pywiim_upnp
         self._upnp_device = upnp_device
         self._description_url = description_url
@@ -131,6 +133,8 @@ class LinkPlayPlayer(Player):
     async def on_unload(self) -> None:
         """Handle logic when the player is unloaded from the Player controller."""
         await super().on_unload()
+        self._native_groups.unregister(self.player_id)
+        self._native_groups.schedule_reconcile()
         await self.cleanup_resources()
 
     async def cleanup_resources(self) -> None:
@@ -151,14 +155,32 @@ class LinkPlayPlayer(Player):
 
     @property
     def can_group_with(self) -> set[str]:
-        """Return the ids of the other generic LinkPlay players this player can group with."""
-        return {
-            player.player_id
-            for player in self.provider.players
-            if isinstance(player, LinkPlayPlayer)
-            and player.available
-            and player.player_id != self.player_id
-        }
+        """Return the ids of the players this player can group with (both backends)."""
+        return self._native_groups.can_group_with(self)
+
+    @property
+    def native_ip(self) -> str | None:
+        """Return the device's current IP address, if known."""
+        return cast("str | None", self._pywiim.host)
+
+    @property
+    def native_pywiim(self) -> PywiimPlayer:
+        """Return the pywiim player used for same-backend high-level grouping."""
+        return self._pywiim
+
+    def make_command_client(self) -> WiiMClient:
+        """
+        Return this player's low-level LinkPlay command client.
+
+        The generic backend already owns a client bound to the shared session for
+        the device's current address; it is reused for topology reads and
+        cross-backend grouping and must never be closed.
+        """
+        return self._client
+
+    def on_native_group_update(self) -> None:
+        """Re-publish state after the topology coordinator changed this player's role."""
+        self._push_state()
 
     async def async_handle_address_change(
         self, new_ip: str, upnp_device: UpnpDevice, description_url: str
@@ -311,54 +333,11 @@ class LinkPlayPlayer(Player):
     ) -> None:
         """Handle SET_MEMBERS command on the player."""
         try:
-            for member_id in player_ids_to_add or []:
-                member = self._require_linkplay_member(member_id)
-                await member._pywiim.join_group(self._pywiim)
-                await self._verify_group_change(member, member_id, expect_slave=True)
-            for member_id in player_ids_to_remove or []:
-                member = self._require_linkplay_member(member_id)
-                await member._pywiim.leave_group()
-                await self._verify_group_change(member, member_id, expect_slave=False)
-        except WiiMGroupCompatibilityError as err:
-            raise PlayerCommandFailed(
-                f"Cannot group {self.name}: incompatible devices ({err})"
-            ) from err
-        except WiiMError as err:
-            raise PlayerCommandFailed(f"set_members failed on {self.name}: {err}") from err
+            await self._native_groups.set_members(self, player_ids_to_add, player_ids_to_remove)
         finally:
             self._schedule_refresh()
 
     # --- Private helpers ---
-
-    def _require_linkplay_member(self, player_id: str) -> LinkPlayPlayer:
-        """
-        Return a same-backend member for a grouping command.
-
-        MA-created grouping stays within the generic LinkPlay backend; a request
-        that targets any other player is rejected as unsupported rather than cast.
-        """
-        member = self.mass.players.get_player(player_id)
-        if not isinstance(member, LinkPlayPlayer):
-            raise UnsupportedFeaturedException(
-                f"Cannot group {player_id} with {self.name}: cross-backend grouping is unsupported"
-            )
-        return member
-
-    async def _verify_group_change(
-        self, member: LinkPlayPlayer, member_id: str, expect_slave: bool
-    ) -> None:
-        """
-        Confirm a grouping operation actually took effect on the device.
-
-        pywiim's ``join_group``/``leave_group`` can return without changing state
-        (a failed join verification, or a leave on an externally-formed group that
-        pywiim has no internal link for), so the member's role is re-checked and a
-        failure is surfaced instead of silently succeeding.
-        """
-        await member._pywiim.refresh(full=False)
-        if member._pywiim.is_slave != expect_slave:
-            verb = "join" if expect_slave else "leave"
-            raise PlayerCommandFailed(f"{member_id} did not {verb} the group led by {self.name}")
 
     def _publish_optimistic_state(self, playback_state: PlaybackState) -> None:
         """
@@ -408,49 +387,28 @@ class LinkPlayPlayer(Player):
                 await self._dmr_device.async_update()
             except UpnpError as err:
                 self.logger.debug("UPnP poll failed for %s: %r", self.name, err)
-        await self._update_group_members()
+        await self._feed_native_topology()
         self._push_state()
 
-    async def _update_group_members(self) -> None:
-        """Resolve the leader's slave list into MA group member ids."""
-        if not self._pywiim.is_master:
-            # Followers and solo players never manage members themselves; MA derives
-            # a follower's relationship from the leader that lists it.
-            self._attr_group_members = []
-            return
-        try:
-            slaves: list[Any] = await self._client.get_slaves_info()
-        except WiiMError as err:
-            self.logger.debug("Failed to fetch slave list for %s: %s", self.name, err)
-            return
-        member_ids: list[str] = []
-        for slave in slaves:
-            if not isinstance(slave, dict):
-                continue
-            if (resolved := self._resolve_member_player_id(slave.get("uuid"))) is not None:
-                member_ids.append(resolved)
-        self._attr_group_members = [self.player_id, *member_ids] if member_ids else []
-
-    def _resolve_member_player_id(self, slave_uuid: str | None) -> str | None:
-        """
-        Resolve a slave's UUID (24-char HTTP or full UDN form) to a registered player id.
-
-        Matches against players already registered by this provider (in either
-        backend) and ignores members that do not resolve to a known player.
-
-        :param slave_uuid: The slave's UUID from the leader's slave list.
-        """
-        if not slave_uuid or (udn := linkplay_slave_uuid_to_udn(slave_uuid)) is None:
-            return None
-        target_hex = udn.removeprefix("uuid:").replace("-", "").upper()
-        for player in self.provider.players:
-            player_id = player.player_id
-            if not player_id.startswith(PLAYER_ID_PREFIX):
-                continue
-            udn_hex = player_id[len(PLAYER_ID_PREFIX) :].removeprefix("uuid:").replace("-", "")
-            if udn_hex.upper() == target_hex:
-                return player_id
-        return None
+    async def _feed_native_topology(self) -> None:
+        """Push this device's raw slave list to the topology coordinator."""
+        if self._pywiim.is_master:
+            try:
+                slaves: list[Any] = await self._client.get_slaves_info()
+            except WiiMError as err:
+                # keep the last known list so a transient read error never drops members
+                self.logger.debug("Failed to fetch slave list for %s: %s", self.name, err)
+                return
+            raw = [
+                uuid
+                for slave in slaves
+                if isinstance(slave, dict) and isinstance(uuid := slave.get("uuid"), str) and uuid
+            ]
+        else:
+            # followers and solo players never manage members themselves
+            raw = []
+        if self._native_groups.set_leader_slaves(self.player_id, raw):
+            await self._native_groups.reconcile()
 
     def _push_state(self) -> None:
         """Map pywiim's cached state onto MA player attributes and publish it."""
@@ -470,12 +428,17 @@ class LinkPlayPlayer(Player):
         # An unknown mute state must stay unknown rather than collapse to "unmuted".
         self._attr_volume_muted = self._pywiim.is_muted
 
-        if self._pywiim.is_slave:
+        if self._native_groups.role_of(self.player_id) == NativeGroupRole.FOLLOWER:
             # A follower's playback is derived by MA from its leader, so only its
-            # own volume/mute is reported and it manages no members of its own.
+            # own volume/mute is reported; it clears its media/source and manages
+            # no members of its own.
+            self._attr_active_source = None
+            self._attr_current_media = None
             self._attr_group_members = []
             self.update_state()
             return
+
+        self._attr_group_members = self._native_groups.members_of(self.player_id)
 
         self._attr_playback_state = PYWIIM_STATE_TO_MA.get(
             self._pywiim.play_state or "", PlaybackState.IDLE

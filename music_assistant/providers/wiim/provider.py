@@ -26,6 +26,7 @@ from music_assistant.helpers.util import (
 from music_assistant.models.player_provider import PlayerProvider
 
 from .constants import LINKPLAY_NOTIFY_ROUTE, PLAYER_ID_PREFIX
+from .grouping import NativeGroupCoordinator
 from .helpers import is_official_manufacturer
 from .linkplay_player import LinkPlayPlayer
 from .player import WiimPlayer
@@ -64,6 +65,7 @@ class WiimProvider(PlayerProvider):
             logging.getLogger("wiim").setLevel(max(self.logger.level + 10, logging.WARNING))
 
         self.wiim_controller = WiimController(self.mass.http_session_no_ssl)
+        self.native_groups = NativeGroupCoordinator(self)
         # Shared UPnP plumbing for the generic LinkPlay backend: the description.xml
         # is served over plain HTTP, and UPnP events use a dedicated NOTIFY route.
         requester = AiohttpSessionRequester(self.mass.http_session_no_ssl, with_sleep=True)
@@ -157,6 +159,7 @@ class WiimProvider(PlayerProvider):
             )
             await player.setup()
             await self.mass.players.register_or_update(player)
+            self.native_groups.schedule_reconcile()
             self.logger.info("WiiM player registered: %s (%s)", wiim_dev.name, player_id)
         except Exception:
             self.logger.exception("Failed to register WiiM player %s", wiim_dev.name)
@@ -218,6 +221,7 @@ class WiimProvider(PlayerProvider):
             if not registered:
                 await player.cleanup_resources()
         if registered:
+            self.native_groups.schedule_reconcile()
             self.logger.info("LinkPlay player registered: %s (%s)", player.name, player_id)
 
     def _candidate_locations(
@@ -319,3 +323,5 @@ class WiimProvider(PlayerProvider):
         else:
             # Official players self-heal their connection; only refresh their identifier.
             mass_player.device_info.add_identifier(IdentifierType.IP_ADDRESS, cur_address)
+        # a moved device may re-resolve a member the topology could not place before
+        self.native_groups.schedule_reconcile()
