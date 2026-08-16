@@ -63,6 +63,7 @@ def _leader_client(slaves: list[str]) -> MagicMock:
     client.get_device_group_info = AsyncMock(side_effect=_info)
     client.get_slaves_info = AsyncMock(side_effect=_slaves_info)
     client.get_device_info_model = AsyncMock(return_value=MagicMock())
+    client.create_group = AsyncMock()
     client.kick_slave = AsyncMock(side_effect=_kick)
     return client
 
@@ -678,6 +679,8 @@ class TestMixedGrouping:
         await coordinator.set_members(leader, None, [FOLLOWER_ID])
 
         leader_client.kick_slave.assert_awaited_once_with("192.168.1.50")
+        # the fresh command client is primed as master so kick_slave's guard passes
+        leader_client.create_group.assert_awaited_once()
         member_client.leave_group.assert_not_called()  # the follower is not commanded directly
 
     async def test_mixed_add_generic_leader_official_follower(self) -> None:

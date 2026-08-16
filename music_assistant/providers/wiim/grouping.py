@@ -15,6 +15,7 @@ from .constants import BACKEND_GENERIC, BACKEND_OFFICIAL
 from .helpers import match_slave_uuid_to_player_id
 
 if TYPE_CHECKING:
+    from pywiim import WiiMClient
     from pywiim.models import DeviceInfo
 
     from .linkplay_player import LinkPlayPlayer
@@ -436,23 +437,26 @@ class NativeGroupCoordinator:
         :param leader: The leader the follower belongs to.
         :param member: The follower to remove.
         """
-        if not (slave_ip := await self._leader_slave_ip(leader, member)):
+        client = leader.make_command_client()
+        if not (slave_ip := await self._leader_slave_ip(client, member)):
             raise PlayerCommandFailed(
                 f"Could not resolve {member.player_id}'s address on leader {leader.player_id}"
             )
+        # a freshly built command client has no cached group role, so prime it as
+        # master (state-only, no request) to satisfy kick_slave's master guard;
+        # membership was already confirmed from the leader's live slave list above.
+        await client.create_group()
         try:
-            await leader.make_command_client().kick_slave(slave_ip)
+            await client.kick_slave(slave_ip)
         except WiiMError as err:
             raise PlayerCommandFailed(f"Failed to ungroup {member.player_id}: {err}") from err
 
-    async def _leader_slave_ip(self, leader: NativePlayer, member: NativePlayer) -> str | None:
+    async def _leader_slave_ip(self, client: WiiMClient, member: NativePlayer) -> str | None:
         """Resolve a follower's address from the leader's own slave list."""
         try:
-            slaves = await leader.make_command_client().get_slaves_info()
+            slaves = await client.get_slaves_info()
         except WiiMError as err:
-            self._provider.logger.debug(
-                "Failed to read slave list of leader %s: %s", leader.player_id, err
-            )
+            self._provider.logger.debug("Failed to read leader slave list: %s", err)
             return None
         for slave in slaves:
             if not isinstance(slave, dict):
