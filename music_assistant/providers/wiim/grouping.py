@@ -147,7 +147,7 @@ class NativeGroupCoordinator:
         self._refreshed_at[player_id] = time.monotonic()
         return changed
 
-    async def refresh_leader(self, player: NativePlayer, *, force: bool = False) -> None:
+    async def refresh_leader(self, player: NativePlayer, *, force: bool = False) -> bool:
         """
         Re-read a player's slave list over its command client and reconcile.
 
@@ -157,10 +157,11 @@ class NativeGroupCoordinator:
 
         :param player: The player whose live slave list to read.
         :param force: Read now even if the slow TTL has not elapsed.
+        :return: Whether a fresh slave list was actually read and applied.
         """
         if not player.native_ip:
             # no address to command yet (never seen or currently unavailable)
-            return
+            return False
         lock = self._refresh_locks.setdefault(player.player_id, asyncio.Lock())
         async with lock:
             # re-check the TTL inside the lock: a concurrent refresh may have just run
@@ -168,16 +169,17 @@ class NativeGroupCoordinator:
                 time.monotonic() - self._refreshed_at.get(player.player_id, 0.0)
                 < OFFICIAL_SLAVE_TTL
             ):
-                return
+                return False
             try:
                 slaves = await player.make_command_client().get_slaves_info()
             except WiiMError as err:
                 self._provider.logger.debug(
                     "Failed to read slave list for %s: %s", player.player_id, err
                 )
-                return
+                return False
             self.set_leader_slaves(player.player_id, _raw_uuids(slaves))
         await self.reconcile()
+        return True
 
     def unregister(self, player_id: str) -> None:
         """Drop a permanently removed player from the topology cache."""
@@ -436,8 +438,14 @@ class NativeGroupCoordinator:
             return (
                 match_slave_uuid_to_player_id(master_uuid, (leader.player_id,)) == leader.player_id
             )
-        # firmware did not report the master uuid: prove it from the leader's list
-        await self.refresh_leader(leader, force=True)
+        # firmware did not report the master uuid: prove it from the leader's list, but
+        # only trust a genuinely fresh read — a retained stale list must not confirm
+        # membership, so a failed refresh fails the verification closed.
+        if not await self.refresh_leader(leader, force=True):
+            raise PlayerCommandFailed(
+                f"Could not confirm {member.player_id} is grouped with {leader.player_id}: "
+                "no fresh topology available"
+            )
         return member.player_id in self.members_of(leader.player_id)
 
     async def _read_group_info(self, client: WiiMClient, member: NativePlayer) -> DeviceGroupInfo:

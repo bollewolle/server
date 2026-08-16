@@ -503,6 +503,18 @@ class TestExpectedLeaderVerification:
 
         provider.wiim_controller.async_join_group.assert_awaited_once()
 
+    async def test_join_fails_closed_when_master_missing_and_refresh_fails(self) -> None:
+        """A missing master_uuid plus a failed leader read must not confirm from stale data."""
+        leader_client = MagicMock()
+        leader_client.get_slaves_info = AsyncMock(side_effect=WiiMError("offline"))
+        leader = _make_player(LEADER_ID, BACKEND_OFFICIAL, command_client=leader_client)
+        follower_client = _follower_client(_ginfo("slave", None))
+        follower = _make_player(FOLLOWER_ID, BACKEND_OFFICIAL, command_client=follower_client)
+        coordinator, _ = _make_coordinator(leader, follower)
+
+        with pytest.raises(PlayerCommandFailed):
+            await coordinator.set_members(leader, [FOLLOWER_ID], None)
+
 
 class TestMixedGrouping:
     """Cross-backend grouping commands the follower over a low-level client."""
