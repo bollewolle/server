@@ -223,7 +223,8 @@ class NativeGroupCoordinator:
 
         Same-backend operations keep their native path; a cross-backend member is
         joined or removed by commanding the follower directly. Every operation is
-        verified against the follower's live role and raises on a no-op.
+        verified against the leader's own live slave list (not the follower's role,
+        which is unreachable for a legacy Wi-Fi Direct follower) and raises on a no-op.
 
         :param leader: The player the grouping command was issued on.
         :param player_ids_to_add: Player ids to join to this leader's group.
@@ -392,6 +393,12 @@ class NativeGroupCoordinator:
             except WiiMError as err:
                 raise PlayerCommandFailed(f"Failed to ungroup {member.player_id}: {err}") from err
         await self._verify_membership(leader, member, joined=False)
+        # the member is confirmed no longer this leader's follower; clear any stale
+        # self-follower flag from its last live read so its state and grouping unblock
+        # now instead of on its next poll (a concurrently discovered new leader still
+        # wins, because the reverse index outranks the self-follower flag on reconcile).
+        if self.set_self_role(member.player_id, False):
+            await self.reconcile()
 
     async def _official_detach(self, leader: NativePlayer, member: NativePlayer) -> None:
         """Ungroup an official follower via the SDK, falling back to a low-level leave."""

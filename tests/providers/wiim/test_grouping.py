@@ -505,6 +505,51 @@ class TestSameBackendGrouping:
 class TestExpectedLeaderVerification:
     """Grouping is verified against the leader the command targeted."""
 
+    async def test_leave_clears_self_follower_immediately(self) -> None:
+        """A confirmed leave clears the member's stale self-follower flag at once."""
+        slaves = [FOLLOWER_HTTP_UUID]
+        member_pywiim = MagicMock()
+
+        async def _leave() -> None:
+            slaves.clear()
+
+        member_pywiim.leave_group = AsyncMock(side_effect=_leave)
+        leader = _make_player(LEADER_ID, BACKEND_GENERIC, command_client=_leader_client(slaves))
+        follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC, pywiim=member_pywiim)
+        coordinator, _ = _make_coordinator(leader, follower)
+        # the follower reported itself a slave on its last live read
+        coordinator.set_self_role(FOLLOWER_ID, True)
+        await coordinator.reconcile()
+        assert coordinator.role_of(FOLLOWER_ID) == NativeGroupRole.FOLLOWER
+
+        await coordinator.set_members(leader, None, [FOLLOWER_ID])
+
+        assert coordinator.role_of(FOLLOWER_ID) == NativeGroupRole.STANDALONE
+
+    async def test_leave_keeps_follower_when_new_reverse_leader_wins(self) -> None:
+        """Clearing the self-flag on leave still yields FOLLOWER under a new known leader."""
+        other_leader_id = "wiim_uuid:22222222-3333-4444-5555-666666666666"
+        slaves_a = [FOLLOWER_HTTP_UUID]
+        member_pywiim = MagicMock()
+
+        async def _leave() -> None:
+            slaves_a.clear()
+
+        member_pywiim.leave_group = AsyncMock(side_effect=_leave)
+        leader_a = _make_player(LEADER_ID, BACKEND_GENERIC, command_client=_leader_client(slaves_a))
+        leader_b = _make_player(other_leader_id, BACKEND_GENERIC)
+        follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC, pywiim=member_pywiim)
+        coordinator, _ = _make_coordinator(leader_a, leader_b, follower)
+        coordinator.set_self_role(FOLLOWER_ID, True)
+        # concurrently, leader B has discovered the follower as its slave
+        coordinator.set_leader_slaves(other_leader_id, [FOLLOWER_HTTP_UUID])
+        await coordinator.reconcile()
+
+        await coordinator.set_members(leader_a, None, [FOLLOWER_ID])
+
+        assert coordinator.role_of(FOLLOWER_ID) == NativeGroupRole.FOLLOWER
+        assert coordinator.leader_of(FOLLOWER_ID) == other_leader_id
+
     async def test_join_landing_on_other_leader_raises(self) -> None:
         """A join that never appears in this leader's slave list is a no-op failure."""
         # the device "joined" but not this leader, so the leader never lists it

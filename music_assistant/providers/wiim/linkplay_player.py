@@ -591,6 +591,24 @@ class LinkPlayPlayer(Player):
     def _handle_upnp_event(
         self, service: UpnpService, state_variables: Sequence[UpnpStateVariable[Any]]
     ) -> None:
-        """Handle a UPnP event by scheduling a fresh state refresh."""
-        del service, state_variables
+        """Handle a UPnP event by refreshing state, forcing a topology re-read on grouping."""
+        del service
         self._schedule_refresh()
+        for state_var in state_variables:
+            if (
+                state_var.name == "LastChange"
+                and state_var.value
+                and "Slave" in str(state_var.value)
+            ):
+                # a slave was added/removed: the TTL-gated poll refresh would miss it,
+                # so force a live topology re-read under its own dedicated task id
+                self._schedule_topology_refresh()
+                break
+
+    def _schedule_topology_refresh(self) -> None:
+        """Force a live topology + self-role re-read, preempting any stale one."""
+        self.mass.create_task(
+            self._native_groups.refresh_leader(self, force=True),
+            task_id=f"wiim_topology_{self.player_id}",
+            abort_existing=True,
+        )

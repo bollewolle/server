@@ -708,6 +708,40 @@ class TestEventing:
         _, kwargs = mock_provider.mass.create_task.call_args
         assert kwargs.get("task_id") == f"linkplay_refresh_{EDIFIER_PLAYER_ID}"
 
+    def test_slave_event_forces_topology_refresh(
+        self, mock_provider: MagicMock, mock_pywiim_player: MagicMock, mock_upnp_device: MagicMock
+    ) -> None:
+        """A grouping (Slave) event forces a live topology re-read under its own task id."""
+        player = _make_player(mock_provider, mock_pywiim_player, mock_upnp_device)
+        state_var = MagicMock()
+        state_var.name = "LastChange"
+        state_var.value = "<Event><Slave>1</Slave></Event>"
+
+        player._handle_upnp_event(MagicMock(), [state_var])
+
+        task_ids = [
+            call.kwargs.get("task_id") for call in mock_provider.mass.create_task.call_args_list
+        ]
+        # the ordinary (TTL-gated) state refresh AND a distinct forced topology refresh
+        assert f"linkplay_refresh_{EDIFIER_PLAYER_ID}" in task_ids
+        assert f"wiim_topology_{EDIFIER_PLAYER_ID}" in task_ids
+
+    def test_non_slave_event_does_not_force_topology_refresh(
+        self, mock_provider: MagicMock, mock_pywiim_player: MagicMock, mock_upnp_device: MagicMock
+    ) -> None:
+        """A non-grouping event only schedules the ordinary state refresh."""
+        player = _make_player(mock_provider, mock_pywiim_player, mock_upnp_device)
+        state_var = MagicMock()
+        state_var.name = "LastChange"
+        state_var.value = "<Event><Volume>10</Volume></Event>"
+
+        player._handle_upnp_event(MagicMock(), [state_var])
+
+        task_ids = [
+            call.kwargs.get("task_id") for call in mock_provider.mass.create_task.call_args_list
+        ]
+        assert f"wiim_topology_{EDIFIER_PLAYER_ID}" not in task_ids
+
 
 class TestSessionOwnership:
     """The shared aiohttp session must never be closed by the generic player."""
