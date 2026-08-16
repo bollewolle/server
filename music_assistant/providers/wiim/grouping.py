@@ -102,8 +102,10 @@ class NativeGroupCoordinator:
         """
         Return every available peer of either backend this player may group with.
 
-        Core applies the final grouping filter (already-grouped leaders, self), so
-        this only widens the candidate set to all compatible available players.
+        Core applies the final grouping filter and auto-ungroups a known follower
+        before regrouping it, so only a follower of a leader MA has NOT discovered is
+        excluded here (it cannot be cleanly moved); every other available peer is a
+        candidate.
 
         :param player: The player requesting its grouping candidates.
         """
@@ -112,7 +114,7 @@ class NativeGroupCoordinator:
             for peer in self._native_players()
             if peer.available
             and peer.player_id != player.player_id
-            and self.role_of(peer.player_id) != NativeGroupRole.FOLLOWER
+            and not self._is_unknown_leader_follower(peer.player_id)
         }
 
     # --- Topology feeders ---
@@ -248,6 +250,13 @@ class NativeGroupCoordinator:
             if getattr(player, "native_backend", None) in _NATIVE_BACKENDS
         ]
 
+    def _is_unknown_leader_follower(self, player_id: str) -> bool:
+        """Return whether a player follows a leader MA has not discovered."""
+        return (
+            self.role_of(player_id) == NativeGroupRole.FOLLOWER
+            and self.leader_of(player_id) is None
+        )
+
     def _rebuild(self) -> None:
         """Recompute roles and membership, then push state to every changed player."""
         registered: dict[str, NativePlayer] = {
@@ -368,6 +377,10 @@ class NativeGroupCoordinator:
             except WiiMError as err:
                 raise PlayerCommandFailed(f"Failed to group {member.player_id}: {err}") from err
         await self._verify_membership(leader, member, joined=True)
+        # the member is now a follower and manages no members of its own; drop any
+        # slave list it cached while it was a leader so a later leave cannot resurrect
+        # a ghost group from that stale list.
+        self.set_leader_slaves(member.player_id, [])
 
     async def _leave(self, leader: NativePlayer, member: NativePlayer) -> None:
         """Remove a member from a leader over the correct backend path and verify it."""
@@ -388,10 +401,7 @@ class NativeGroupCoordinator:
             except WiiMError as err:
                 raise PlayerCommandFailed(f"Failed to ungroup {member.player_id}: {err}") from err
         else:
-            try:
-                await member.make_command_client().leave_group()
-            except WiiMError as err:
-                raise PlayerCommandFailed(f"Failed to ungroup {member.player_id}: {err}") from err
+            await self._leader_side_detach(leader, member)
         await self._verify_membership(leader, member, joined=False)
         # the member is confirmed no longer this leader's follower; clear any stale
         # self-follower flag from its last live read so its state and grouping unblock
@@ -401,22 +411,58 @@ class NativeGroupCoordinator:
             await self.reconcile()
 
     async def _official_detach(self, leader: NativePlayer, member: NativePlayer) -> None:
-        """Ungroup an official follower via the SDK, falling back to a low-level leave."""
+        """Ungroup an official follower via the SDK, falling back to a leader-side kick."""
         member_udn = cast("WiimPlayer", member).native_device_udn
         try:
             await self._provider.wiim_controller.async_ungroup_device(member_udn)
         except WiimException as err:
             raise PlayerCommandFailed(f"Failed to ungroup {member.player_id}: {err}") from err
         # the SDK ungroups from its own managed cache and can silently no-op on a
-        # recovered/external group; if the leader still lists the follower, issue the
-        # real low-level follower leave (as the mixed path does).
+        # recovered/external group; if the leader still lists the follower, kick it
+        # from the leader (as the mixed path does).
         if await self.refresh_leader(leader, force=True) and member.player_id in self.members_of(
             leader.player_id
         ):
-            try:
-                await member.make_command_client().leave_group()
-            except WiiMError as err:
-                raise PlayerCommandFailed(f"Failed to ungroup {member.player_id}: {err}") from err
+            await self._leader_side_detach(leader, member)
+
+    async def _leader_side_detach(self, leader: NativePlayer, member: NativePlayer) -> None:
+        """
+        Remove a follower by kicking it from the leader.
+
+        The leader is always reachable and knows the follower's address (even the
+        private Wi-Fi Direct one), so kicking from the leader works where a leave
+        sent to the follower's own LAN address would not.
+
+        :param leader: The leader the follower belongs to.
+        :param member: The follower to remove.
+        """
+        if not (slave_ip := await self._leader_slave_ip(leader, member)):
+            raise PlayerCommandFailed(
+                f"Could not resolve {member.player_id}'s address on leader {leader.player_id}"
+            )
+        try:
+            await leader.make_command_client().kick_slave(slave_ip)
+        except WiiMError as err:
+            raise PlayerCommandFailed(f"Failed to ungroup {member.player_id}: {err}") from err
+
+    async def _leader_slave_ip(self, leader: NativePlayer, member: NativePlayer) -> str | None:
+        """Resolve a follower's address from the leader's own slave list."""
+        try:
+            slaves = await leader.make_command_client().get_slaves_info()
+        except WiiMError as err:
+            self._provider.logger.debug(
+                "Failed to read slave list of leader %s: %s", leader.player_id, err
+            )
+            return None
+        for slave in slaves:
+            if not isinstance(slave, dict):
+                continue
+            if match_slave_uuid_to_player_id(slave.get("uuid"), (member.player_id,)) == (
+                member.player_id
+            ):
+                ip = slave.get("ip")
+                return ip if isinstance(ip, str) and ip else None
+        return None
 
     async def _verify_membership(
         self, leader: NativePlayer, member: NativePlayer, *, joined: bool
