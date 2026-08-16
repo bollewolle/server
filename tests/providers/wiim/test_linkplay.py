@@ -288,6 +288,7 @@ class TestStateMapping:
         player._attr_group_members = [EDIFIER_PLAYER_ID, "wiim_uuid:other"]
         player._attr_active_source = _MA_STREAM_URI  # a stale, previously-set source
         player.set_current_media(uri="http://old/stream", title="Stale", clear_all=True)
+        player._attr_playback_state = PlaybackState.PLAYING
 
         player._push_state()
 
@@ -295,6 +296,7 @@ class TestStateMapping:
         assert player._attr_group_members == []
         assert player._attr_active_source is None
         assert player._attr_current_media is None
+        assert player._attr_playback_state == PlaybackState.IDLE
 
 
 class TestSourceTakeover:

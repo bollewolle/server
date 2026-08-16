@@ -410,7 +410,11 @@ class WiimPlayer(Player):
         # fed from a live group read on the poll/event refresh path.
         if self._native_groups.role_of(self.player_id) == NativeGroupRole.FOLLOWER:
             # Following a leader (possibly a generic one): MA derives playback from the
-            # leader, so this player publishes only its own volume/mute here.
+            # leader, so this player publishes only its own volume/mute here. Reset the
+            # raw playback state to idle so a self-reported follower whose leader MA has
+            # not discovered (no synced_to parent) does not stay stuck on its old state;
+            # a known follower still mirrors its resolved leader through synced_to.
+            self._attr_playback_state = PlaybackState.IDLE
             self._attr_active_source = None
             self._attr_current_media = None
             self._attr_group_members = []

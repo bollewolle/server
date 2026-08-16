@@ -306,14 +306,18 @@ class TestGroupMembers:
             device=mock_wiim_device,
         )
         player.update_state = MagicMock()  # type: ignore[misc,method-assign]
-        player._attr_current_media = PlayerMedia(uri="x", title="stale")
+        stale_media: PlayerMedia | None = PlayerMedia(uri="x", title="stale")
+        player._attr_current_media = stale_media
         player._attr_group_members = ["stale"]
+        stale_state: PlaybackState = PlaybackState.PLAYING
+        player._attr_playback_state = stale_state
 
         player._update_ma_state_from_sdk_cache()
 
         assert player._attr_group_members == []
         assert player._attr_active_source is None
         assert player._attr_current_media is None
+        assert player._attr_playback_state == PlaybackState.IDLE
 
 
 class TestSourceList:

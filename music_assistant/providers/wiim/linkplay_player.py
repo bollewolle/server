@@ -439,9 +439,12 @@ class LinkPlayPlayer(Player):
         self._attr_volume_muted = self._pywiim.is_muted
 
         if self._native_groups.role_of(self.player_id) == NativeGroupRole.FOLLOWER:
-            # A follower's playback is derived by MA from its leader, so only its
-            # own volume/mute is reported; it clears its media/source and manages
-            # no members of its own.
+            # A follower's playback is derived by MA from its leader, so only its own
+            # volume/mute is reported and it manages no members of its own. Reset the
+            # raw playback state to idle so a self-reported follower whose leader MA has
+            # not discovered (no synced_to parent) does not stay stuck on its old state;
+            # a known follower still mirrors its resolved leader through synced_to.
+            self._attr_playback_state = PlaybackState.IDLE
             self._attr_active_source = None
             self._attr_current_media = None
             self._attr_group_members = []
