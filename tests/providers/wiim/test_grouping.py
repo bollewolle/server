@@ -94,6 +94,7 @@ def _make_player(
         command_client.get_device_group_info = AsyncMock(
             return_value=MagicMock(role=live_role, master_uuid=live_master, slave_uuids=[])
         )
+        command_client.get_slaves_info = AsyncMock(return_value=[])
         command_client.get_device_info_model = AsyncMock(
             return_value=MagicMock(needs_wifi_direct_multiroom=False)
         )
@@ -292,6 +293,7 @@ class TestSelfHealing:
         """An official leader re-reads its live group state only once per TTL unless forced."""
         client = MagicMock()
         client.get_device_group_info = AsyncMock(return_value=_ginfo("solo", None))
+        client.get_slaves_info = AsyncMock(return_value=[])
         leader = _make_player(LEADER_ID, BACKEND_OFFICIAL, command_client=client)
         coordinator, _ = _make_coordinator(leader)
 
@@ -317,6 +319,38 @@ class TestSelfHealing:
 
         await coordinator.refresh_leader(leader, force=True)  # read fails
         assert coordinator.members_of(LEADER_ID) == [LEADER_ID, FOLLOWER_ID]
+
+    async def test_solo_with_failing_slave_list_keeps_members(self) -> None:
+        """A master reported as 'solo' by a failed slave-list read keeps its members."""
+        follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC)
+        client = MagicMock()
+        # get_device_group_info swallows a failed slave-list read and reports solo
+        client.get_device_group_info = AsyncMock(return_value=_ginfo("solo", None))
+        client.get_slaves_info = AsyncMock(side_effect=WiiMError("slave list offline"))
+        leader = _make_player(LEADER_ID, BACKEND_OFFICIAL, command_client=client)
+        coordinator, _ = _make_coordinator(leader, follower)
+        coordinator.set_leader_slaves(LEADER_ID, [FOLLOWER_HTTP_UUID])
+        await coordinator.reconcile()
+        assert coordinator.members_of(LEADER_ID) == [LEADER_ID, FOLLOWER_ID]
+
+        # the strict slave-list read fails, so the refresh is non-destructive
+        assert await coordinator.refresh_leader(leader, force=True) is False
+        assert coordinator.members_of(LEADER_ID) == [LEADER_ID, FOLLOWER_ID]
+
+    async def test_genuine_solo_clears_members(self) -> None:
+        """A leader whose strict slave-list read is truly empty drops its members."""
+        follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC)
+        client = MagicMock()
+        client.get_device_group_info = AsyncMock(return_value=_ginfo("solo", None))
+        client.get_slaves_info = AsyncMock(return_value=[])
+        leader = _make_player(LEADER_ID, BACKEND_OFFICIAL, command_client=client)
+        coordinator, _ = _make_coordinator(leader, follower)
+        coordinator.set_leader_slaves(LEADER_ID, [FOLLOWER_HTTP_UUID])
+        await coordinator.reconcile()
+        assert coordinator.members_of(LEADER_ID) == [LEADER_ID, FOLLOWER_ID]
+
+        assert await coordinator.refresh_leader(leader, force=True) is True
+        assert coordinator.members_of(LEADER_ID) == []
 
     async def test_concurrent_reconcile_is_serialized(self) -> None:
         """Concurrent reconciles are serialized and leave a consistent snapshot."""
@@ -847,6 +881,22 @@ class TestMixedGrouping:
             await coordinator.set_members(leader, [FOLLOWER_ID], None)
         member_client.join_slave.assert_not_called()
 
+    async def test_remove_fails_typed_when_slave_list_unreadable(self) -> None:
+        """A remove whose leader slave-list read fails raises instead of silently no-op'ing."""
+        client = MagicMock()
+        # the leader reads as 'solo' only because its slave-list endpoint is failing
+        client.get_device_group_info = AsyncMock(return_value=_ginfo("solo", None))
+        client.get_slaves_info = AsyncMock(side_effect=WiiMError("slave list offline"))
+        client.get_device_info_model = AsyncMock(
+            return_value=MagicMock(needs_wifi_direct_multiroom=False)
+        )
+        leader = _make_player(LEADER_ID, BACKEND_OFFICIAL, ip="192.168.1.20", command_client=client)
+        follower = _make_player(FOLLOWER_ID, BACKEND_GENERIC, command_client=MagicMock())
+        coordinator, _ = _make_coordinator(leader, follower)
+
+        with pytest.raises(PlayerCommandFailed):
+            await coordinator.set_members(leader, None, [FOLLOWER_ID])
+
     async def test_api_error_is_chained(self) -> None:
         """A device API error during a mixed join is chained into the typed failure."""
         member_client = MagicMock()
@@ -899,6 +949,7 @@ class TestMixedGrouping:
 
         leader_client = MagicMock()
         leader_client.get_device_group_info = AsyncMock(side_effect=_info)
+        leader_client.get_slaves_info = AsyncMock(return_value=[])
         leader_client.get_device_info_model = AsyncMock(
             return_value=MagicMock(needs_wifi_direct_multiroom=False)
         )
@@ -1121,6 +1172,7 @@ class TestConcurrentRefresh:
 
         client = MagicMock()
         client.get_device_group_info = AsyncMock(side_effect=_slow_read)
+        client.get_slaves_info = AsyncMock(return_value=[])
         leader = _make_player(LEADER_ID, BACKEND_OFFICIAL, command_client=client)
         coordinator, _ = _make_coordinator(leader)
 

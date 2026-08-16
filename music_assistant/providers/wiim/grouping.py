@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from enum import StrEnum
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from music_assistant_models.errors import PlayerCommandFailed
 from pywiim import WiiMError
@@ -166,11 +166,11 @@ class NativeGroupCoordinator:
         """
         Re-read a player's live group state over its command client and reconcile.
 
-        A single ``get_device_group_info`` read yields both the device's own role
-        (the self-follower signal) and, when it leads, its slave list. Reads for one
-        player are serialized so overlapping refreshes cannot apply an older response
-        after a newer one, and a failed read keeps the previous state so a temporarily
-        unreachable device loses neither its members nor its self-role.
+        A live read yields both the device's own role (the self-follower signal) and,
+        when it leads, its slave list. Reads for one player are serialized so
+        overlapping refreshes cannot apply an older response after a newer one, and a
+        failed read keeps the previous state so a temporarily unreachable device loses
+        neither its members nor its self-role.
 
         :param player: The player whose live group state to read.
         :param force: Read now even if the slow TTL has not elapsed.
@@ -187,8 +187,19 @@ class NativeGroupCoordinator:
                 < OFFICIAL_SLAVE_TTL
             ):
                 return False
+            client = player.make_command_client()
             try:
-                info = await player.make_command_client().get_device_group_info()
+                info = await client.get_device_group_info()
+                if info.role == "slave":
+                    is_follower, raw = True, []
+                elif info.role == "master":
+                    is_follower, raw = False, list(info.slave_uuids)
+                else:
+                    # get_device_group_info swallows a failed slave-list read and reports
+                    # "solo", which would wipe a real leader's members; confirm with a
+                    # strict read so a transient failure retains the cached topology.
+                    is_follower = False
+                    raw = self._normalize_slave_uuids(await client.get_slaves_info())
             except WiiMError as err:
                 self._provider.logger.debug(
                     "Failed to read group state for %s: %s", player.player_id, err
@@ -198,8 +209,7 @@ class NativeGroupCoordinator:
             # apply a stale device response to a different registered instance
             if self._mass.players.get_player(player.player_id) is not player:
                 return False
-            self.set_self_role(player.player_id, info.role == "slave")
-            raw = list(info.slave_uuids) if info.role == "master" else []
+            self.set_self_role(player.player_id, is_follower)
             self.set_leader_slaves(player.player_id, raw)
         await self.reconcile()
         return True
@@ -509,6 +519,15 @@ class NativeGroupCoordinator:
                 ip = slave.get("ip")
                 return ip if isinstance(ip, str) and ip else None
         return None
+
+    @staticmethod
+    def _normalize_slave_uuids(slaves_info: list[dict[str, Any]]) -> list[str]:
+        """Extract the slave uuids from a raw getSlaveList response (addressable entries)."""
+        return [
+            (slave.get("uuid") or "").replace("uuid:", "")
+            for slave in slaves_info
+            if isinstance(slave, dict) and slave.get("ip")
+        ]
 
     async def _verify_membership(
         self, leader: NativePlayer, member: NativePlayer, *, joined: bool
